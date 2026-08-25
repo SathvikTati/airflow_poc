@@ -209,8 +209,9 @@ trigger 09_persistent_schema_change.json demo9
 Then look at all four consequences:
 
 ```bash
-head -4 configs/hr/staging/employees.yaml       # version 2 + provenance comment
-ls configs/_versions/employees/staging/         # v1.yaml, changelog.jsonl
+docker compose exec airflow bash -lc "cd /opt/project && python -c \
+  \"from config.store import VariableConfigStore as V; \
+    print(V().load_raw_ref('employees/staging')['metadata'])\""   # version: 2
 ls migrations/versions/                         # 0001_baseline.py + generated revision
 psql -c "select column_name, data_type from information_schema.columns
          where table_schema='staging' and table_name='employees_stg' order by ordinal_position"
@@ -221,7 +222,7 @@ psql -c "select employee_id, location from staging.employees_stg order by 1 limi
 Verified output:
 
 ```
-[persistence] Persisted employees staging config v1 -> v2 (schema add column location varchar (persist=True))
+[store]       Wrote Variable 'etl_config__employees__staging' as v2 (schema add column location varchar (persist=True))
 [schema]      Wrote Alembic revision migrations/versions/20260824111142_9101f9fe099a_employees_stg.py
 [alembic]     Running upgrade 0001_baseline -> 9101f9fe099a, employees/staging: staging.employees_stg (add location varchar)
 
@@ -235,8 +236,9 @@ Verified output:
  EMP-001     | Bengaluru
 ```
 
-Note the difference from Demo 8: the config is now **v2** (v1 archived byte-for-byte), and
-the database change is in an Alembic revision that can be downgraded.
+Note the difference from Demo 8: the Variable is now **v2** (the previous value is in
+Airflow's audit log under Browse → Audit Log), and the database change is in an Alembic
+revision that can be downgraded.
 
 Roll it all back:
 

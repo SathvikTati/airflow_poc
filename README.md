@@ -105,16 +105,26 @@ docker compose run --rm seed         # generate the 3 Excel files, publish to S3
 docker compose up -d airflow         # migrate + seed the config store + airflow standalone
 ```
 
-The container bootstrap seeds the **database config store** from `configs/*.yaml` if it is
-empty. To re-import after editing a YAML file:
+The container bootstrap seeds the **Airflow Variables** from `configs/*.yaml` if none
+exist. To re-import after editing a YAML file:
 
 ```bash
 docker compose exec airflow bash -lc "cd /opt/project && python scripts/import_configs.py"
 ```
 
-Airflow UI: <http://localhost:8080> — this POC sets
-`AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS=true`, so no login is required. Unpause
-`generic_etl_dag` and trigger it with a JSON config.
+Airflow UI: <http://localhost:8080>. Login is required and uses **Airflow's own auth
+manager** — no custom UI and no custom auth anywhere in this project:
+
+| user | role | password |
+|---|---|---|
+| `sathvik` | admin | `pass123` |
+| `bhagat` | admin | `pass123` |
+| `jishnu` | viewer | `pass123` |
+
+Passwords come from `ETL_UI_PASSWORD_<NAME>` in `docker-compose.yml`; the entrypoint seeds
+SimpleAuthManager's password file, which only generates a password for a user missing from
+it. Roles are enforced by Airflow: a `PATCH` to a Variable returns 200 for `sathvik` and
+**403 for `jishnu`**. Change these before exposing the UI anywhere.
 
 Then run everything:
 
@@ -160,37 +170,58 @@ restores every config file to its earliest archived version.
 
 ## 4. Where configuration lives
 
-**The database is the source of truth.** `config.dataset_config` holds one row per
-version of one `(dataset, layer)` document; exactly one row per pair is active, enforced by
-a partial unique index rather than by convention. `configs/*.yaml` is the **seed** and the
-offline fallback.
+**Airflow Variables are the source of truth**, and the Airflow metadata database is the
+only place configuration is stored. `configs/*.yaml` is the seed and the offline fallback.
 
 ```
-configs/*.yaml  ──scripts/import_configs.py──►  config.dataset_config  ──►  discovery
-   (seed)                                          (source of truth)
+Admin -> Variables
+  etl_config__<dataset>__<staging|base>   the config document (YAML, comments intact)
+  etl_function__<key>                     a user-authored Python transformation
+  etl_config_index / etl_function_index   what a *task* reads to list them
 ```
+
+Edit a Variable in the UI and the next DAG parse (15s here) uses it — no deploy, no file
+change. Verified: editing `city` to `[trim, uppercase]` in `etl_config__customer_address__staging`
+turned `San Francisco` into `SAN FRANCISCO` on the next run.
 
 | | |
 |---|---|
-| Active store | `ETL_CONFIG_SOURCE=database` (default) or `files` |
-| Read | `ConfigStore.load()` — `DatabaseConfigStore` / `FileConfigStore` |
-| Seed | `python scripts/import_configs.py` (idempotent; `--dry-run`, `--if-empty`, `--prune`) |
-| History | `python main.py --history <dataset>` |
+| Active store | `ETL_CONFIG_SOURCE=variables` (default) or `files` |
+| Seed / re-seed | `python scripts/import_configs.py` (idempotent; `--dry-run`, `--if-empty`, `--prune`) |
+| History | Airflow's own audit log — Browse → Audit Log, or `python main.py --history <dataset>` |
 | Which store am I using? | every entry point logs it; `python main.py --list` prints it first |
 
 Passing a directory (`discover_datasets(root)`, `ConfigResolver(configs_root=...)`) always
-means files — an explicit directory is an explicit request. That is how the offline
-self-test runs without a database.
+means files — that is how the offline self-test runs with no Airflow at all.
 
-Documents are stored **unexpanded**: `${ETL_S3_BUCKET}` is kept verbatim in the row and
-expanded on load, so one stored document works in every environment.
+Documents are stored **unexpanded**: `${ETL_S3_BUCKET}` stays verbatim in the Variable and
+is expanded on load, so one Variable works in every environment.
 
-Two consequences worth knowing:
+### Why an index Variable
 
-- `persist: true` no longer rewrites your YAML — it inserts a new version row. The
-  comment-loss limitation of the file-based approach is gone.
-- The store is read at DAG parse time, so if Postgres is unreachable the DAG parses to zero
-  task groups (logged). The file store remains available via `ETL_CONFIG_SOURCE=files`.
+Airflow 3 deliberately blocks metadata-DB access from task code, so a task cannot *list*
+Variables — only read them by key. Discovery therefore reads `etl_config_index`, and the
+DAG processor (which does have DB access) **refreshes that index automatically** whenever
+it disagrees with reality. A config created straight in Admin → Variables is picked up on
+the next parse with no extra step.
+
+### History and attribution
+
+There is deliberately no version table. Airflow records every Variable change in its own
+`log` table with the user, the timestamp and the **full submitted value**:
+
+```
+ when     | event          | owner   | bytes
+ 07:04:46 | patch_variable | sathvik |   151
+```
+
+Two caveats worth knowing:
+
+- Only edits that go through the UI/REST API or CLI are logged. Writes the framework makes
+  itself (a `persist: true` override, the importer) use the ORM and are recorded in the
+  ETL's own `audit.run_details` and task logs instead.
+- That `log` table is what `airflow db clean` prunes. If it is your config history, set
+  retention deliberately or exclude it.
 
 ## 5. Configuration
 
@@ -209,7 +240,7 @@ configs/
 ├── crm/{staging,base}/customer_address.yaml    # S3      → staging.customer_address_stg → base.customer_address
 ├── hr/{staging,base}/employees.yaml            # SFTP    → staging.employees_stg        → base.employees
 ├── hr/{staging,base}/departments.yaml          # local   → staging.departments_stg      → base.departments
-└── _versions/                                  # archived config versions (persist=true)
+└── _versions/                                  # archives, only in ETL_CONFIG_SOURCE=files mode
 ```
 
 `${ENV_VAR}` is expanded in any config string (used for `${ETL_S3_BUCKET}` and
@@ -309,6 +340,45 @@ with the exact problem.
 Add one by decorating a `Series -> Series` function in `transform/registry.py`; unknown
 names fail with the list of registered operations.
 
+### User-defined transformations (no code change)
+
+Create a Variable `etl_function__<key>` holding Python source and reference it by key from
+any config. It **shadows a built-in of the same name**, which is the point of making it
+configurable:
+
+```python
+# Variable: etl_function__trim
+def trim(value):
+    return str(value).strip()
+```
+
+```yaml
+transformations:
+  - field: customer_id
+    operations: [trim, normalize_id]   # resolved against the registry, then built-ins
+```
+
+The source is **never executed in the Airflow process**. Each batch runs in a throwaway
+container — `--network none`, capped memory/CPU/PIDs, read-only rootfs with a `noexec`
+tmpfs, `cap-drop ALL`, `no-new-privileges`, uid 65534, wall-clock timeout — with the
+payload on a read-only mount and results on stdout. Consecutive registry operations share
+one container; built-ins stay vectorised in-process, and order is preserved either way.
+
+Verified against real attack code:
+
+| probe | outcome |
+|---|---|
+| `socket.create_connection(("1.1.1.1", 80))` | `Errno 101 Network unreachable` |
+| `open("/etc/evil", "w")` | `Errno 30 Read-only file system` |
+| `open("/opt/project/docker-compose.yml")` | `Errno 2 No such file` — host files not mounted |
+| `while True: pass` | killed at the 30s timeout |
+| `bytearray(2_000_000_000)` | OOM-killed, exit 137 |
+
+If Docker is unreachable the run **fails** — user code is never executed in-process as a
+fallback. Reaching the daemon means mounting `/var/run/docker.sock`, which is
+root-equivalent on the host: the same compromise Airflow's own `DockerOperator` makes, and
+documented in `transform/sandbox.py`.
+
 ### Mapping types
 
 `direct` (one source field), `concat` (≥2 fields + `separator`), `default`
@@ -326,8 +396,8 @@ names fail with the list of registered operations.
 Three layers, lowest to highest:
 
 ```
-config.dataset_config   <   Airflow Variable   <   trigger JSON
-   (versioned truth)      (etl_runtime_defaults)   (this run only)
+etl_config__<ds>__<layer>   <   etl_runtime_defaults   <   trigger JSON
+   (the stored config)         (standing defaults)      (this run only)
 ```
 
 The **Variable holds the same document as the trigger JSON**, so anything you can send at
@@ -437,7 +507,7 @@ Un-nested override keys apply to the **staging** layer. Use an explicit `"stagin
 | `persist` | Configuration | Database |
 |---|---|---|
 | `false` | effective config only; YAML untouched | permanent table untouched; the full effective schema is materialised in `ephemeral.<schema>_<table>__<run_id>` and dropped when the run finishes |
-| `true` | YAML rewritten as v(n+1), previous version archived under `configs/_versions/` | Alembic revision generated **and applied** |
+| `true` | the Variable is rewritten with `metadata.version` bumped; Airflow's audit log holds the previous value | Alembic revision generated **and applied** |
 
 So `persist: false` is observable during the run and leaves no trace after it; `persist:
 true` leaves both a config version and a migration.
@@ -479,9 +549,9 @@ no config or code change.
 ```
 Database schema                 Configuration
 ───────────────                 ─────────────
-Alembic                         config.dataset_config
-migrations/versions/*.py        one row per version, one active
-alembic upgrade head            v1 → v2 → ... (updated_by, updated_at, note)
+Alembic                         Airflow Variables
+migrations/versions/*.py        etl_config__<dataset>__<layer>
+alembic upgrade head            history = Airflow's audit log (who/when/value)
 ```
 
 A `persist: true` override therefore writes to **both** stores: a new config version row
@@ -518,8 +588,9 @@ mkdir -p configs/finance/{staging,base}
 docker compose exec airflow bash -lc "cd /opt/project && python scripts/import_configs.py"
 ```
 
-Or insert the two rows into `config.dataset_config` directly — the store is the source of
-truth, and the YAML route above is just the seeding path.
+Or create the two Variables directly in Admin → Variables — they are the source of truth,
+and the YAML route above is just the seeding path. The DAG processor indexes them on its
+next parse.
 
 Within one DAG-parse interval (15s here) `generic_etl_dag` gains an `invoices` task group.
 No DAG edit, no engine edit, no migration — the staging and base tables are created from
@@ -538,9 +609,10 @@ Spec ambiguities resolved, and POC-level simplifications, stated plainly:
 2. **Demo 5 vs 6 baseline** — the brief shows `employee_id` with two different permanent
    operation lists. `employee_id` matches §15 (`[trim, uppercase]`), and `department_id`
    carries `[trim, uppercase, normalize_id]` so Demo 6's `remove` has a real target.
-3. **`persist: true` writes a config version row**, not a file — so nothing is lost. In
-   `ETL_CONFIG_SOURCE=files` mode it still rewrites the YAML via `yaml.safe_dump` and loses
-   comments in that one file (the previous version is archived intact).
+3. **`persist: true` writes the Variable back** with `metadata.version` bumped. There is no
+   version table: Airflow's audit log is the history (see §4). In
+   `ETL_CONFIG_SOURCE=files` mode it rewrites the YAML instead and loses comments in that
+   one file (the previous version is archived intact).
 4. **`persist: false` schema changes** use a run-scoped table in the `ephemeral` schema.
    This keeps the permanent table genuinely untouched while making the change observable
    during the run — the alternative (add column, then drop it) would modify the real table.
@@ -565,7 +637,12 @@ Spec ambiguities resolved, and POC-level simplifications, stated plainly:
 12. **Dependency granularity is the dataset**, not the layer: `employees.staging` waits for
     `departments.base`. Slightly stricter than necessary, but it is the safe direction and
     keeps the graph easy to read.
-13. **`persist: true` commits the config version before the ETL runs** (in `resolve_config`,
+13. **No custom UI or auth.** Config and function editing use Admin → Variables, and
+    login uses Airflow's SimpleAuthManager. A FastAPI admin UI was built and then removed
+    deliberately: it duplicated a screen Airflow already has, and a second auth system is
+    a liability, not a feature. The cost is that Airflow cannot validate a document on
+    save — a bad edit is accepted and fails at the next run's `validate_config`.
+14. **`persist: true` commits the config version before the ETL runs** (in `resolve_config`,
     so the run itself executes the new version), while the matching Alembic migration is
     applied later, during the load. If the load then fails you get a config version whose
     column does not exist yet. It self-heals: the loader's drift check generates the missing
@@ -575,7 +652,7 @@ Spec ambiguities resolved, and POC-level simplifications, stated plainly:
 
 ## 12. Verified
 
-- `scripts/selftest.py` — 53/53 checks with a database (48 + 6 skipped without one) (discovery, both layouts, all four selection rules,
+- `scripts/selftest.py` — 59/59 checks with Airflow + Docker reachable (52 + 7 skipped offline) (discovery, both layouts, all four selection rules,
   add/remove/set semantics, ambiguity rejection, persist=false immutability, persist=true
   versioning + archival, ordered transformations, mapping types and casts, validation
   modes, invalid-config rejection).
@@ -592,17 +669,27 @@ Spec ambiguities resolved, and POC-level simplifications, stated plainly:
 - Variable shapes: an inert `etl_runtime_defaults` left every dataset SUCCESS; a split
   `etl_datasets` with `exclude: ["customer_address"]` skipped exactly that dataset on a run
   triggered with `{}`.
+- Variables as the config store: full DAG run reading every config from
+  `etl_config__*` (all three datasets SUCCESS); editing `city` to `[trim, uppercase]` in a
+  Variable turned `San Francisco` into `SAN FRANCISCO` on the next run with no deploy;
+  a Variable whose metadata disagrees with its key is rejected.
+- Sandboxed user code: `trim -> normalize_id` over 6 values ran in **one** container inside
+  the DAG; network, filesystem, timeout and memory probes were all blocked (table in §5).
+- Airflow auth: `sathvik`/`bhagat`/`jishnu` log in with the seeded passwords (201), a wrong
+  password is refused (401), a Variable `PATCH` succeeds for the admin (200) and is refused
+  for the viewer (403), and the edit is attributed to `sathvik` in Airflow's audit log.
 - UI management: with `AIRFLOW_CONN_*` set, a UI connection edit was silently ignored
   (`BaseHook` resolved `postgres`, the UI showed `edited-in-ui`); after moving connections
   into the metastore the same edit took effect immediately. An `etl_runtime_defaults`
   Variable steered a run triggered with `{}` — `employees` SKIPPED and `city` uppercased —
   and `audit.run_config` recorded trigger, variable_defaults and effective separately.
   Deleting the Variable restored default behaviour.
-- Database config store: full DAG run reading config from `config.dataset_config`
-  (all three datasets SUCCESS, groups `hr`/`crm` preserved); `import_configs.py` is a clean
-  no-op on re-run; `persist: true` wrote `employees/staging` v2 while the YAML file stayed
-  byte-identical; `reset_demos.py` rolls the store back to the seeded version and keeps
-  checked-in migrations.
+- `persist: true` under the Variable store: wrote `etl_config__employees__staging` as v2,
+  generated and applied an Alembic revision, and `location` appeared in
+  `staging.employees_stg`; `reset_demos.py` then rolled the Variable back to v1, deleted the
+  generated revision and dropped the column, keeping checked-in migrations intact.
+- `ETL_CONFIG_SOURCE=files` still discovers all three datasets, so the framework runs with
+  no Airflow at all (which is how the offline self-test works).
 - Ordering: `airflow dags show` contains `departments.finalize -> employees.select`;
   in run `ordered1` the two wave-100 datasets started together and `employees` started
   after both finished. `with_dependencies: true` on `include: ["employees"]` pulled
