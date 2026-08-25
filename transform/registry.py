@@ -44,6 +44,10 @@ def available_operations() -> List[str]:
     return sorted(_REGISTRY)
 
 
+def has_operation(name: str) -> bool:
+    return name in _REGISTRY
+
+
 def _as_text(series: pd.Series) -> pd.Series:
     return series.astype("string")
 
