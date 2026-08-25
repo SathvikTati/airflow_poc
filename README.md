@@ -94,6 +94,9 @@ required).
 
 ---
 
+> **Demoing this?** `docs/DEMO.md` is a follow-along script that covers
+> every feature, with the commands and the expected output.
+
 ## 3. Quickstart
 
 ```bash
