@@ -11,3 +11,7 @@ boto3>=1.34
 paramiko>=3.4
 # Sandboxed execution of user-authored transformation code
 docker>=7.0
+# Configuration browser (thin client over Airflow's REST API)
+fastapi>=0.110
+uvicorn>=0.27
+python-multipart>=0.0.9
