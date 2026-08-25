@@ -8,7 +8,7 @@ x-etl-env: &etl-env
   PYTHONPATH: /opt/project
   ETL_PROJECT_ROOT: /opt/project
   ETL_CONFIGS_DIR: /opt/project/configs
-  ETL_DB_URL: postgresql+psycopg2://etl:etl@postgres:5432/etl
+  ETL_DB_URL: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
   # Airflow Variables are the source of truth for dataset configuration and for
   # transformation functions; configs/*.yaml is the seed (scripts/import_configs.py)
   # and the offline fallback.
@@ -98,6 +98,14 @@ services:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__CORE__DAGS_FOLDER: /opt/project/dags
+      # The config UI is an Airflow plugin: Airflow mounts its FastAPI app onto
+      # its own API server, so one container serves Airflow at / and the UI at
+      # /config on port 8080. See plugins/config_ui.py.
+      AIRFLOW__CORE__PLUGINS_FOLDER: /opt/project/plugins
+      ETL_UI_PREFIX: /config
+      # Writes still go through the REST API so the audit log attributes them to
+      # the signed-in user -- now a loopback call, same process.
+      ETL_AIRFLOW_API_URL: http://localhost:8080
       AIRFLOW__CORE__PARALLELISM: "16"
       AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "16"
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
@@ -127,6 +135,37 @@ services:
       interval: 15s
       timeout: 10s
       retries: 20
+
+  # The same UI on its own port, for running it without Airflow's API server.
+  # Not started by default -- the plugin above already serves it on 8080:
+  #   docker compose --profile standalone up -d config-ui   -> localhost:8000
+  config-ui:
+    profiles: ["standalone"]
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    user: "${AIRFLOW_UID:-50000}:0"
+    environment:
+      <<: *etl-env
+      ETL_AIRFLOW_API_URL: http://airflow:8080
+      ETL_UI_PREFIX: ""
+      # Reads come from the metastore (and need the same Fernet key to decrypt
+      # Variables); *writes* go through Airflow's API so its audit log attributes
+      # them to the signed-in user. A hardened deployment would read through the
+      # API too and drop these two, at the cost of more round-trips.
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+      AIRFLOW__CORE__FERNET_KEY: "j8ge60mEIE_a6VhDJOkgMNWcMOvAPRwldRMeq3EuUn8="
+    volumes:
+      - .:/opt/project
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "8000:8000"
+    working_dir: /opt/project
+    # The Airflow image entrypoint prepends "airflow" to any command; only
+    # bash and python are passed through, hence "python -m uvicorn".
+    command: ["python", "-m", "uvicorn", "admin.app:app",
+              "--host", "0.0.0.0", "--port", "8000"]
 
   # One-shot: generate the three sample Excel files and publish them to S3/SFTP/local.
   #   docker compose run --rm seed
