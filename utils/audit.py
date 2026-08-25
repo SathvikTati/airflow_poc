@@ -28,6 +28,7 @@ _JSON_COLUMNS = {
 }
 
 _ALLOWED_COLUMNS = _JSON_COLUMNS | {
+    "client",
     "group_name",
     "source",
     "staging_status",
