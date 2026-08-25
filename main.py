@@ -50,19 +50,36 @@ def _load_conf(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def _history(dataset: str) -> int:
-    """Config version history -- rows in the database store."""
-    from config.store import DatabaseConfigStore
+    """Change history straight from Airflow's own audit log.
 
-    rows = DatabaseConfigStore().history(dataset)
-    if not rows:
-        print(f"No configuration history for '{dataset}'")
+    Every Variable edit is recorded in the Airflow ``log`` table with the user,
+    the timestamp and the full submitted value -- so there is no separate version
+    table to keep in step.
+    """
+    from sqlalchemy import create_engine, text
+
+    from config.store import CONFIG_PREFIX
+
+    url = os.environ.get("AIRFLOW__DATABASE__SQL_ALCHEMY_CONN")
+    if not url:
+        print("Set AIRFLOW__DATABASE__SQL_ALCHEMY_CONN to read the Airflow audit log")
         return 1
-    print(f"{'LAYER':<9} {'VER':>4} {'ACTIVE':<7} {'UPDATED_BY':<20} {'WHEN':<20} NOTE")
-    for row in rows:
-        when = row["updated_at"].strftime("%Y-%m-%d %H:%M:%S") if row["updated_at"] else "-"
-        print(f"{row['layer']:<9} {row['version']:>4} "
-              f"{'yes' if row['is_active'] else '':<7} "
-              f"{(row['updated_by'] or '-'):<20} {when:<20} {row['note'] or ''}")
+    engine = create_engine(url)
+    like = f"%{CONFIG_PREFIX}{dataset}%"
+    with engine.begin() as conn:
+        rows = conn.execute(text(
+            "SELECT dttm, event, owner, extra FROM log "
+            "WHERE event LIKE '%variable%' AND extra LIKE :like "
+            "ORDER BY dttm DESC LIMIT 25"
+        ), {"like": like}).fetchall()
+    if not rows:
+        print(f"No recorded Variable changes for '{dataset}'")
+        return 1
+    print(f"{'WHEN':<20} {'EVENT':<22} {'WHO':<18} SIZE")
+    for dttm, event, owner, extra in rows:
+        print(f"{dttm.strftime('%Y-%m-%d %H:%M:%S'):<20} {event:<22} "
+              f"{(owner or '-'):<18} {len(extra or '')} bytes")
+    print("\nFull values are in the Airflow UI: Browse -> Audit Log")
     return 0
 
 

@@ -185,6 +185,13 @@ def discover_datasets(root: Optional[Path] = None,
     return ordered
 
 
+def config_source_name() -> str:
+    """Human-readable name of the active configuration store."""
+    from config.store import get_store
+
+    return get_store().describe()
+
+
 def dataset_names(root: Optional[Path] = None) -> List[str]:
     """Cheap parse-time listing used by the DAG to build its task groups."""
     return sorted(discover_datasets(root).keys())

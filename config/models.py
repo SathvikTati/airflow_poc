@@ -58,6 +58,9 @@ class Metadata(StrictModel):
     source_system: Optional[str] = None
     description: Optional[str] = None
     owner: Optional[str] = None
+    # Grouping label. With configs in Variables there is no directory to
+    # infer it from, so it is declared here (optional).
+    group: Optional[str] = None
     # --- execution ordering -------------------------------------------------
     # seq_id is a coarse "wave": every dataset in a lower wave finishes before a
     # higher wave starts. depends_on states a hard, per-dataset prerequisite --

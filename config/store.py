@@ -1,69 +1,112 @@
 """Configuration stores.
 
-The database is the source of truth for dataset configuration; YAML files are the
-seed and the offline fallback. Both are hidden behind one interface so that
-discovery, the resolver and the engine are unaware of where a config came from:
+Configuration lives in **Airflow Variables** -- Admin -> Variables is the edit
+surface, and the Airflow metadata database is the only place it is stored:
+
+    etl_config__<dataset>__<staging|base>   =  the config document (YAML or JSON)
+
+Both stores are hidden behind one interface so discovery, the resolver and the
+engine are unaware of where a config came from:
 
     ConfigStore
-    ├── DatabaseConfigStore   (config.dataset_config -- ETL_CONFIG_SOURCE=database)
-    └── FileConfigStore       (configs/**.yaml       -- ETL_CONFIG_SOURCE=files)
+    ├── VariableConfigStore   (Airflow Variables -- ETL_CONFIG_SOURCE=variables)
+    └── FileConfigStore       (configs/**.yaml   -- ETL_CONFIG_SOURCE=files)
 
 Which one is active is explicit: the ETL_CONFIG_SOURCE environment variable, or
 passing a directory to discover_datasets()/ConfigResolver (which always means
 files). Every entry point logs the store it used, because "which config was
 live?" must never be a guess.
+
+History and attribution come from Airflow's own audit log: every Variable edit is
+recorded in the ``log`` table with the user, the timestamp and the full submitted
+value. There is deliberately no second version table.
 """
 from __future__ import annotations
 
-import json
 import os
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+import yaml
 
 from config.models import DatasetConfig
 from utils.logging import get_logger
 
 log = get_logger("config.store")
 
-DATABASE = "database"
+VARIABLES = "variables"
 FILES = "files"
 LAYERS = ("staging", "base")
 
+# Airflow Variable key prefix for config documents.
+CONFIG_PREFIX = os.environ.get("ETL_CONFIG_VARIABLE_PREFIX", "etl_config__")
+# Optional fallback index for deployments where listing Variables is not possible.
+CONFIG_INDEX_VARIABLE = "etl_config_index"
+
 
 def configured_source() -> str:
-    """Active store name. Database is the default -- it is the source of truth."""
-    source = (os.environ.get("ETL_CONFIG_SOURCE") or DATABASE).strip().lower()
-    if source not in (DATABASE, FILES):
+    """Active store name. Airflow Variables are the default -- the source of truth."""
+    source = (os.environ.get("ETL_CONFIG_SOURCE") or VARIABLES).strip().lower()
+    if source not in (VARIABLES, FILES):
         raise ValueError(
-            f"ETL_CONFIG_SOURCE must be '{DATABASE}' or '{FILES}', got '{source}'"
+            f"ETL_CONFIG_SOURCE must be '{VARIABLES}' or '{FILES}', got '{source}'"
         )
     return source
 
 
+def variable_key(dataset: str, layer: str) -> str:
+    return f"{CONFIG_PREFIX}{dataset}__{layer}"
+
+
+def parse_variable_key(key: str) -> Optional[tuple]:
+    """'etl_config__employees__staging' -> ('employees', 'staging')."""
+    if not key.startswith(CONFIG_PREFIX):
+        return None
+    remainder = key[len(CONFIG_PREFIX):]
+    if "__" not in remainder:
+        return None
+    dataset, layer = remainder.rsplit("__", 1)
+    if layer not in LAYERS or not dataset:
+        return None
+    return dataset, layer
+
+
+def parse_document(key: str, raw: Any) -> Dict[str, Any]:
+    """Parse a Variable value. YAML is a superset of JSON, so both work."""
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Variable '{key}' is not valid YAML/JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Variable '{key}' must hold a mapping, got {type(parsed).__name__}")
+    return parsed
+
+
 class ConfigStore(ABC):
-    """Read and version dataset configuration documents."""
+    """Read and write dataset configuration documents."""
 
     name: str = ""
 
     @abstractmethod
     def load(self) -> Dict[str, "DatasetEntry"]:
-        """All active documents, indexed by metadata.dataset."""
+        """All documents, indexed by metadata.dataset."""
 
     @abstractmethod
     def refs(self) -> List[str]:
-        """'<dataset>/<layer>' for every active document."""
+        """'<dataset>/<layer>' for every stored document."""
 
     @abstractmethod
     def load_ref(self, ref: str) -> Dict[str, Any]:
-        """One raw document by ref, with ${ENV_VAR} expanded."""
+        """One document by ref, with ${ENV_VAR} expanded."""
 
     @abstractmethod
     def persist(self, dataset: str, layer: str, payload: Dict[str, Any],
                 changes: List[str], updated_by: str = "runtime-override",
                 group_name: Optional[str] = None) -> int:
-        """Store ``payload`` as the next version and return that version."""
+        """Store ``payload`` and return its metadata.version."""
 
     def describe(self) -> str:
         return self.name
@@ -82,14 +125,12 @@ class ConfigStore(ABC):
     def split_ref(ref: str) -> tuple:
         parts = str(ref).split("/")
         if len(parts) != 2 or parts[1] not in LAYERS:
-            raise ValueError(
-                f"Config ref must be '<dataset>/<layer>', got '{ref}'"
-            )
+            raise ValueError(f"Config ref must be '<dataset>/<layer>', got '{ref}'")
         return parts[0], parts[1]
 
 
 class FileConfigStore(ConfigStore):
-    """YAML on disk. Seeds the database and runs the framework without one."""
+    """YAML on disk. Seeds the Variables and runs the framework without Airflow."""
 
     name = FILES
 
@@ -112,7 +153,8 @@ class FileConfigStore(ConfigStore):
                     "(dataset identity must not be inferred from file names)"
                 )
             relative = path.relative_to(self.root)
-            group = relative.parts[0] if len(relative.parts) > 1 else "default"
+            group = metadata.get("group") or (
+                relative.parts[0] if len(relative.parts) > 1 else "default")
             entry = entries.setdefault(dataset,
                                        DatasetEntry(dataset=dataset, group=group))
             if layer in entry.layers:
@@ -137,209 +179,262 @@ class FileConfigStore(ConfigStore):
             raise KeyError(f"No {layer} config for dataset '{dataset}' in {self.root}")
         return entry.layers[layer].raw
 
+    def load_raw_ref(self, ref: str) -> Optional[Dict[str, Any]]:
+        """Unexpanded document -- what the importer compares against."""
+        from config.discovery import load_yaml
+
+        dataset, layer = self.split_ref(ref)
+        entry = self.load().get(dataset)
+        if entry is None or layer not in entry.layers:
+            return None
+        path = entry.layers[layer].path
+        return load_yaml(path, expand=False) if path else entry.layers[layer].raw
+
     def persist(self, dataset: str, layer: str, payload: Dict[str, Any],
                 changes: List[str], updated_by: str = "runtime-override",
                 group_name: Optional[str] = None) -> int:
         from config.persistence import persist_config
 
-        # group_name is ignored: for files the directory decides the group.
-        path = self._path_for(dataset, layer)
-        return persist_config(path, payload, changes,
-                             versions_root=self.root / "_versions")
-
-    def _path_for(self, dataset: str, layer: str) -> Path:
         entry = self.load().get(dataset)
         if entry is None or layer not in entry.layers:
             raise KeyError(f"No {layer} config for dataset '{dataset}'")
         path = entry.layers[layer].path
         if path is None:
             raise ValueError(f"Config {dataset}/{layer} has no file to write")
-        return path
+        return persist_config(path, payload, changes,
+                              versions_root=self.root / "_versions")
 
     def origin_of(self, ref: str) -> str:
         dataset, layer = self.split_ref(ref)
-        try:
-            return str(self._path_for(dataset, layer))
-        except Exception:
-            return f"files:{ref}"
+        entry = self.load().get(dataset)
+        if entry and layer in entry.layers:
+            return entry.layers[layer].origin
+        return f"files:{ref}"
 
     def describe(self) -> str:
         return f"files:{self.root}"
 
 
-class DatabaseConfigStore(ConfigStore):
-    """config.dataset_config -- the source of truth."""
+class VariableConfigStore(ConfigStore):
+    """Airflow Variables -- the source of truth, edited in Admin -> Variables."""
 
-    name = DATABASE
+    name = VARIABLES
 
-    def __init__(self, engine=None) -> None:
-        self._engine_override = engine
+    # -- variable access ---------------------------------------------------
+    @staticmethod
+    def _read(key: str) -> Any:
+        from config.runtime import _read_variable
 
-    @property
-    def engine(self):
-        if self._engine_override is not None:
-            return self._engine_override
-        from utils.db import etl_engine
+        return _read_variable(key)
 
-        return etl_engine()
+    @staticmethod
+    def _write(key: str, value: str) -> None:
+        """Set a Variable, preferring the task-context SDK over the metastore."""
+        errors = []
+        try:
+            from airflow.sdk import Variable
+
+            Variable.set(key=key, value=value)
+            return
+        except Exception as exc:
+            errors.append(f"airflow.sdk: {type(exc).__name__}: {exc}")
+        try:
+            from airflow.models import Variable as ModelVariable
+
+            ModelVariable.set(key=key, value=value)
+            return
+        except Exception as exc:
+            errors.append(f"airflow.models: {type(exc).__name__}: {exc}")
+        raise RuntimeError(f"Could not write Airflow Variable '{key}': {'; '.join(errors)}")
+
+    @staticmethod
+    def _delete(key: str) -> bool:
+        try:
+            from airflow.models import Variable as ModelVariable
+
+            return bool(ModelVariable.delete(key))
+        except Exception as exc:
+            log.warning("Could not delete Variable '%s': %s", key, exc)
+            return False
+
+    def _scan_metastore(self) -> Optional[List[str]]:
+        """Keys straight from the metadata DB, or None where that is not allowed.
+
+        Available at DAG-parse time and from the CLI. **Not** available inside a
+        task: Airflow 3 deliberately keeps task code away from the metadata
+        database, which is why the index below exists.
+        """
+        try:
+            from airflow.models import Variable as ModelVariable
+            from airflow.settings import Session
+
+            session = Session()
+            try:
+                rows = session.query(ModelVariable.key).all()
+            finally:
+                session.close()
+            return sorted(key for (key,) in rows if key.startswith(CONFIG_PREFIX))
+        except Exception as exc:
+            log.debug("Cannot list Variables from the metastore: %s", exc)
+            return None
+
+    def _read_index(self) -> List[str]:
+        """Keys from the index Variable -- readable from anywhere, including tasks."""
+        raw = self._read(CONFIG_INDEX_VARIABLE)
+        if not raw:
+            return []
+        parsed = raw if isinstance(raw, (dict, list)) else yaml.safe_load(raw)
+        if isinstance(parsed, dict):
+            parsed = parsed.get("configs") or []
+        keys = []
+        for ref in parsed or []:
+            text = str(ref)
+            if text.startswith(CONFIG_PREFIX):
+                keys.append(text)
+            elif "/" in text:
+                keys.append(variable_key(*text.split("/", 1)))
+        return sorted(set(keys))
+
+    def write_index(self, keys: List[str]) -> None:
+        refs = sorted(
+            f"{parsed[0]}/{parsed[1]}"
+            for parsed in (parse_variable_key(key) for key in keys) if parsed
+        )
+        self._write(CONFIG_INDEX_VARIABLE,
+                    yaml.safe_dump({"configs": refs}, sort_keys=False))
+        log.info("Updated '%s' with %d config ref(s)", CONFIG_INDEX_VARIABLE, len(refs))
+
+    def list_keys(self) -> List[str]:
+        """Every config Variable key.
+
+        The index Variable is the portable source (a task can read it); a
+        metastore scan is authoritative where it is permitted. When the scan
+        works and disagrees with the index, the index is rewritten -- so a config
+        created straight in Admin -> Variables is picked up automatically on the
+        next DAG parse, with no extra step for whoever added it.
+        """
+        scanned = self._scan_metastore()
+        indexed = self._read_index()
+        if scanned is None:
+            if not indexed:
+                log.warning(
+                    "Cannot list Variables here and '%s' is empty, so no datasets "
+                    "were discovered. Run scripts/import_configs.py to rebuild it.",
+                    CONFIG_INDEX_VARIABLE)
+            return indexed
+        if sorted(scanned) != sorted(indexed):
+            log.info("Config index is stale (%d indexed vs %d present); refreshing",
+                     len(indexed), len(scanned))
+            try:
+                self.write_index(scanned)
+            except Exception as exc:
+                log.warning("Could not refresh '%s': %s", CONFIG_INDEX_VARIABLE, exc)
+        return scanned
+
+    # -- ConfigStore -------------------------------------------------------
+    def refs(self) -> List[str]:
+        found = []
+        for key in self.list_keys():
+            parsed = parse_variable_key(key)
+            if parsed is None:
+                log.warning("Ignoring Variable '%s': expected "
+                            "%s<dataset>__<staging|base>", key, CONFIG_PREFIX)
+                continue
+            found.append(f"{parsed[0]}/{parsed[1]}")
+        return sorted(found)
+
+    def load_raw_ref(self, ref: str) -> Optional[Dict[str, Any]]:
+        dataset, layer = self.split_ref(ref)
+        key = variable_key(dataset, layer)
+        raw = self._read(key)
+        if raw in (None, ""):
+            return None
+        return parse_document(key, raw)
+
+    def load_ref(self, ref: str) -> Dict[str, Any]:
+        from config.discovery import expand_env
+
+        document = self.load_raw_ref(ref)
+        if document is None:
+            dataset, layer = self.split_ref(ref)
+            raise KeyError(
+                f"No Variable '{variable_key(dataset, layer)}' -- create it in "
+                "Admin -> Variables, or seed it with scripts/import_configs.py"
+            )
+        return expand_env(document)
 
     def load(self) -> Dict[str, "DatasetEntry"]:
-        from sqlalchemy import text
-
         from config.discovery import ConfigFile, DatasetEntry, expand_env
 
         entries: Dict[str, DatasetEntry] = {}
-        with self.engine.begin() as conn:
-            rows = conn.execute(text(
-                "SELECT dataset, layer, version, group_name, payload "
-                "FROM config.dataset_config WHERE is_active ORDER BY dataset, layer"
-            )).fetchall()
-
-        for row in rows:
-            dataset, layer, version, group, payload = row
-            raw = expand_env(_as_dict(payload))
-            # The stored document is authoritative; keep version in sync with the row.
-            raw.setdefault("metadata", {})["version"] = version
+        for ref in self.refs():
+            dataset, layer = self.split_ref(ref)
+            document = self.load_raw_ref(ref)
+            if document is None:
+                continue
+            raw = expand_env(document)
+            metadata = raw.get("metadata") or {}
+            # Identity still comes from inside the document, never from the key.
+            if metadata.get("dataset") != dataset or metadata.get("layer") != layer:
+                raise ValueError(
+                    f"Variable '{variable_key(dataset, layer)}' declares "
+                    f"dataset={metadata.get('dataset')!r} layer={metadata.get('layer')!r}, "
+                    f"which does not match its key. Rename the Variable or fix metadata."
+                )
             entry = entries.setdefault(
-                dataset, DatasetEntry(dataset=dataset, group=group or "default")
+                dataset,
+                DatasetEntry(dataset=dataset, group=metadata.get("group") or "default"),
             )
             entry.layers[layer] = ConfigFile(
-                path=None, raw=raw, origin=f"db://{dataset}/{layer}/v{version}"
+                path=None, raw=raw,
+                origin=f"variable://{variable_key(dataset, layer)}",
             )
         if not entries:
             log.warning(
-                "config.dataset_config holds no active rows -- seed it with "
-                "`python scripts/import_configs.py`"
-            )
+                "No '%s*' Variables found -- seed them with "
+                "`python scripts/import_configs.py`", CONFIG_PREFIX)
         return entries
-
-    def refs(self) -> List[str]:
-        from sqlalchemy import text
-
-        with self.engine.begin() as conn:
-            rows = conn.execute(text(
-                "SELECT dataset, layer FROM config.dataset_config "
-                "WHERE is_active ORDER BY dataset, layer"
-            )).fetchall()
-        return [f"{dataset}/{layer}" for dataset, layer in rows]
-
-    def load_ref(self, ref: str) -> Dict[str, Any]:
-        from sqlalchemy import text
-
-        from config.discovery import expand_env
-
-        dataset, layer = self.split_ref(ref)
-        with self.engine.begin() as conn:
-            row = conn.execute(text(
-                "SELECT version, payload FROM config.dataset_config "
-                "WHERE dataset = :dataset AND layer = :layer AND is_active"
-            ), {"dataset": dataset, "layer": layer}).fetchone()
-        if row is None:
-            raise KeyError(f"No active {layer} config for dataset '{dataset}'")
-        version, payload = row
-        raw = expand_env(_as_dict(payload))
-        raw.setdefault("metadata", {})["version"] = version
-        return raw
-
-    def active_version(self, dataset: str, layer: str) -> Optional[int]:
-        from sqlalchemy import text
-
-        with self.engine.begin() as conn:
-            return conn.execute(text(
-                "SELECT version FROM config.dataset_config "
-                "WHERE dataset = :dataset AND layer = :layer AND is_active"
-            ), {"dataset": dataset, "layer": layer}).scalar()
-
-    def load_raw_ref(self, ref: str) -> Optional[Dict[str, Any]]:
-        """The stored document verbatim -- ${ENV_VAR} NOT expanded.
-
-        The importer compares against this; comparing against the expanded form
-        would make every document containing a placeholder look changed on every
-        run.
-        """
-        from sqlalchemy import text
-
-        dataset, layer = self.split_ref(ref)
-        with self.engine.begin() as conn:
-            row = conn.execute(text(
-                "SELECT payload FROM config.dataset_config "
-                "WHERE dataset = :dataset AND layer = :layer AND is_active"
-            ), {"dataset": dataset, "layer": layer}).fetchone()
-        return _as_dict(row[0]) if row else None
 
     def persist(self, dataset: str, layer: str, payload: Dict[str, Any],
                 changes: List[str], updated_by: str = "runtime-override",
                 group_name: Optional[str] = None) -> int:
-        """Insert the next version and flip the active pointer, atomically."""
-        from sqlalchemy import text
+        """Write the document back to its Variable, bumping metadata.version.
 
-        document = dict(payload)
+        Airflow records the edit in its audit log (who, when, full value), so this
+        is the whole history mechanism -- there is no separate version table.
+        """
+        import copy
+
+        document = copy.deepcopy(payload)
         metadata = dict(document.get("metadata") or {})
+        version = int(metadata.get("version", 1)) + 1
+        metadata["version"] = version
+        if group_name:
+            metadata.setdefault("group", group_name)
+        document["metadata"] = metadata
 
-        with self.engine.begin() as conn:
-            current = conn.execute(text(
-                "SELECT COALESCE(MAX(version), 0) FROM config.dataset_config "
-                "WHERE dataset = :dataset AND layer = :layer"
-            ), {"dataset": dataset, "layer": layer}).scalar() or 0
-            new_version = int(current) + 1
-            # Keep the group across versions unless the caller states one.
-            inherited_group = conn.execute(text(
-                "SELECT group_name FROM config.dataset_config "
-                "WHERE dataset = :dataset AND layer = :layer "
-                "ORDER BY version DESC LIMIT 1"
-            ), {"dataset": dataset, "layer": layer}).scalar()
-            metadata["version"] = new_version
-            document["metadata"] = metadata
+        key = variable_key(dataset, layer)
+        body = yaml.safe_dump(document, sort_keys=False, allow_unicode=True, width=100)
+        self._write(key, body)
+        if key not in self._read_index():
+            try:
+                self.write_index(sorted(set(self._read_index()) | {key}))
+            except Exception as exc:
+                log.warning("Could not add '%s' to the config index: %s", key, exc)
+        log.info("Wrote Variable '%s' as v%s by %s (%s)",
+                 key, version, updated_by, "; ".join(changes) or "n/a")
+        return version
 
-            conn.execute(text(
-                "UPDATE config.dataset_config SET is_active = false "
-                "WHERE dataset = :dataset AND layer = :layer AND is_active"
-            ), {"dataset": dataset, "layer": layer})
-            conn.execute(text(
-                "INSERT INTO config.dataset_config "
-                "(dataset, layer, version, group_name, payload, is_active, "
-                " updated_by, updated_at, note) "
-                "VALUES (:dataset, :layer, :version, :group_name, "
-                "CAST(:payload AS jsonb), true, :updated_by, :updated_at, :note)"
-            ), {
-                "dataset": dataset,
-                "layer": layer,
-                "version": new_version,
-                "group_name": group_name or inherited_group or "default",
-                "payload": json.dumps(document, default=str),
-                "updated_by": updated_by,
-                "updated_at": datetime.now(timezone.utc),
-                "note": "; ".join(changes) or None,
-            })
+    def delete_ref(self, ref: str) -> bool:
+        dataset, layer = self.split_ref(ref)
+        return self._delete(variable_key(dataset, layer))
 
-        log.info("Persisted %s/%s config v%s -> v%s in the database (%s)",
-                 dataset, layer, current, new_version, "; ".join(changes) or "n/a")
-        return new_version
-
-    def history(self, dataset: str, layer: Optional[str] = None) -> List[Dict[str, Any]]:
-        from sqlalchemy import text
-
-        sql = (
-            "SELECT dataset, layer, version, is_active, updated_by, updated_at, note "
-            "FROM config.dataset_config WHERE dataset = :dataset "
-        )
-        params: Dict[str, Any] = {"dataset": dataset}
-        if layer:
-            sql += "AND layer = :layer "
-            params["layer"] = layer
-        sql += "ORDER BY layer, version"
-        with self.engine.begin() as conn:
-            return [dict(row._mapping) for row in conn.execute(text(sql), params)]
+    def origin_of(self, ref: str) -> str:
+        dataset, layer = self.split_ref(ref)
+        return f"variable://{variable_key(dataset, layer)}"
 
     def describe(self) -> str:
-        return "database:config.dataset_config"
-
-
-def _as_dict(payload: Any) -> Dict[str, Any]:
-    """psycopg2 returns jsonb as a dict; tolerate a text column too."""
-    if isinstance(payload, dict):
-        return payload
-    return json.loads(payload)
+        return f"airflow-variables:{CONFIG_PREFIX}*"
 
 
 def get_store(root: Optional[Path] = None, source: Optional[str] = None) -> ConfigStore:
@@ -353,4 +448,4 @@ def get_store(root: Optional[Path] = None, source: Optional[str] = None) -> Conf
     chosen = (source or configured_source()).strip().lower()
     if chosen == FILES:
         return FileConfigStore()
-    return DatabaseConfigStore()
+    return VariableConfigStore()
