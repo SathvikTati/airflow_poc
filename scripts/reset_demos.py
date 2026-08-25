@@ -80,57 +80,23 @@ def restore_configs() -> int:
 
 
 def restore_config_store() -> int:
-    """Roll the database store back to the version seeded from YAML.
+    """Re-seed the config Variables from the YAML files.
 
-    Versions created by runtime overrides are dropped, so a `persist: true` demo
-    can be replayed. The seeded version is reactivated rather than re-imported,
-    keeping the history honest about where each version came from.
+    Airflow Variables hold the live configuration, so "reset" means writing the
+    committed YAML back over whatever the last run or UI edit left there. The
+    previous values remain visible in Airflow's audit log.
     """
-    from sqlalchemy import text
+    import subprocess
 
-    from config.store import DatabaseConfigStore
-
-    store = DatabaseConfigStore()
-    try:
-        refs = store.refs()
-    except Exception as exc:
-        log.warning("No database config store to reset (%s)", exc)
+    script = project_root() / "scripts" / "import_configs.py"
+    result = subprocess.run([sys.executable, str(script)],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        log.warning("Could not re-seed config Variables: %s",
+                    (result.stderr or "").strip()[-400:])
         return 0
-
-    rolled_back = 0
-    with store.engine.begin() as conn:
-        pairs = conn.execute(text(
-            "select distinct dataset, layer from config.dataset_config"
-        )).fetchall()
-        for dataset, layer in pairs:
-            seeded = conn.execute(text(
-                "select version from config.dataset_config "
-                "where dataset = :d and layer = :l and updated_by = 'import_configs' "
-                "order by version limit 1"
-            ), {"d": dataset, "l": layer}).scalar()
-            if seeded is None:
-                log.warning("%s/%s was never seeded from YAML; leaving it alone",
-                            dataset, layer)
-                continue
-            extra = conn.execute(text(
-                "select count(*) from config.dataset_config "
-                "where dataset = :d and layer = :l and version > :v"
-            ), {"d": dataset, "l": layer, "v": seeded}).scalar() or 0
-            if not extra:
-                continue
-            # Drop the override versions, then make the seed active again.
-            conn.execute(text(
-                "delete from config.dataset_config "
-                "where dataset = :d and layer = :l and version > :v"
-            ), {"d": dataset, "l": layer, "v": seeded})
-            conn.execute(text(
-                "update config.dataset_config set is_active = (version = :v) "
-                "where dataset = :d and layer = :l"
-            ), {"d": dataset, "l": layer, "v": seeded})
-            log.info("Rolled %s/%s back to seeded v%s (dropped %d override version(s))",
-                     dataset, layer, seeded, extra)
-            rolled_back += 1
-    return rolled_back
+    log.info("Re-seeded config Variables from YAML")
+    return 1
 
 
 def reset_migrations() -> int:

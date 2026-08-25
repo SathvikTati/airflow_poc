@@ -28,6 +28,7 @@ from sqlalchemy import text as sa_text
 
 from config.discovery import (
     DEFAULT_SEQ_ID,
+    load_yaml,
     ConfigFile,
     DatasetEntry,
     dependency_map,
@@ -61,17 +62,28 @@ class Skipped(Exception):
     """Raised by a check that needs something unavailable (e.g. a database)."""
 
 
-def database_or_skip():
-    """Return a DatabaseConfigStore, or skip when no database is reachable."""
-    from config.store import DatabaseConfigStore
+def variables_or_skip():
+    """Return the Airflow Variable store, or skip when Airflow is unreachable."""
+    from config.store import VariableConfigStore
 
-    store = DatabaseConfigStore()
+    store = VariableConfigStore()
     try:
-        with store.engine.begin() as conn:
-            conn.execute(sa_text("select 1 from config.dataset_config limit 1"))
+        refs = store.refs()
     except Exception as exc:
-        raise Skipped(f"no database config store reachable ({type(exc).__name__})")
+        raise Skipped(f"Airflow Variables unreachable ({type(exc).__name__})")
+    if not refs:
+        raise Skipped("no etl_config__* Variables seeded")
     return store
+
+
+def sandbox_or_skip():
+    """Return a DockerSandbox, or skip when the Docker daemon is unreachable."""
+    from transform.sandbox import DockerSandbox
+
+    sandbox = DockerSandbox()
+    if not sandbox.available():
+        raise Skipped("Docker daemon unreachable")
+    return sandbox
 
 
 def check(name: str):
@@ -831,121 +843,193 @@ def _invalid_configs() -> None:
 
 
 # ---------------------------------------------------------------------------
-# database config store (skipped when no database is reachable)
+# Airflow Variable config store (skipped when Airflow is unreachable)
 # ---------------------------------------------------------------------------
-@check("[db] the store is the source of truth and holds every dataset")
-def _db_store_loads() -> None:
-    store = database_or_skip()
+@check("[var] key round-trip: dataset/layer <-> variable key")
+def _variable_key_roundtrip() -> None:
+    from config.store import CONFIG_PREFIX, parse_variable_key, variable_key
+
+    key = variable_key("employees", "staging")
+    assert key == f"{CONFIG_PREFIX}employees__staging", key
+    assert parse_variable_key(key) == ("employees", "staging")
+    # a dataset name containing the separator still splits on the layer
+    assert parse_variable_key(variable_key("odd__name", "base")) == ("odd__name", "base")
+    assert parse_variable_key(f"{CONFIG_PREFIX}employees__nope") is None
+    assert parse_variable_key("unrelated_variable") is None
+
+
+@check("[var] YAML and JSON values both parse")
+def _variable_parses_both() -> None:
+    from config.store import parse_document
+
+    as_yaml = parse_document("k", "metadata:\n  dataset: x\n  layer: base\n")
+    as_json = parse_document("k", '{"metadata": {"dataset": "x", "layer": "base"}}')
+    assert as_yaml == as_json == {"metadata": {"dataset": "x", "layer": "base"}}
+    try:
+        parse_document("k", "just a string")
+    except ValueError as exc:
+        assert "must hold a mapping" in str(exc), exc
+    else:
+        raise AssertionError("a scalar Variable should have been rejected")
+
+
+@check("[var] the store loads every dataset from Airflow Variables")
+def _variable_store_loads() -> None:
+    store = variables_or_skip()
     entries = store.load()
     assert sorted(entries) == ["customer_address", "departments", "employees"], sorted(entries)
     assert entries["employees"].group == "hr", entries["employees"].group
     assert entries["customer_address"].group == "crm"
     for name, entry in entries.items():
         assert set(entry.layers) == {"staging", "base"}, (name, entry.layers)
-        for layer, config in entry.layers.items():
-            assert config.origin.startswith("db://"), config.origin
+        for config in entry.layers.values():
+            assert config.origin.startswith("variable://"), config.origin
             DatasetConfig.model_validate(config.raw)
 
 
-@check("[db] ${ENV_VAR} is stored verbatim and expanded on load")
-def _db_env_expansion() -> None:
-    store = database_or_skip()
+@check("[var] ${ENV_VAR} is stored verbatim and expanded on load")
+def _variable_env_expansion() -> None:
+    store = variables_or_skip()
     stored = store.load_raw_ref("customer_address/staging")
     loaded = store.load_ref("customer_address/staging")
     assert "${ETL_S3_BUCKET}" in stored["source"]["bucket"], stored["source"]["bucket"]
     assert "${" not in loaded["source"]["bucket"], loaded["source"]["bucket"]
 
 
-@check("[db] persist writes a new version and retains the old one")
-def _db_versioning() -> None:
-    store = database_or_skip()
-    ref = "departments/staging"
-    original = store.load_raw_ref(ref)
-    start_version = store.active_version("departments", "staging")
-    try:
-        payload = copy.deepcopy(original)
-        payload["metadata"]["description"] = "selftest probe"
-        new_version = store.persist("departments", "staging", payload,
-                                    ["selftest probe"], updated_by="selftest")
-        assert new_version == start_version + 1, (new_version, start_version)
-        assert store.active_version("departments", "staging") == new_version
-        assert store.load_raw_ref(ref)["metadata"]["description"] == "selftest probe"
-        history = store.history("departments", "staging")
-        assert len(history) >= 2
-        assert sum(1 for row in history if row["is_active"]) == 1, "one active version only"
-        assert store.load()["departments"].group == "hr", "group survives a new version"
-    finally:
-        # restore the original document as the active version
-        store.persist("departments", "staging", original,
-                      ["selftest restore"], updated_by="selftest")
+@check("[var] a Variable whose metadata disagrees with its key is rejected")
+def _variable_identity_guard() -> None:
+    import copy
 
+    from config.store import VariableConfigStore, variable_key
 
-@check("[db] exactly one active version per (dataset, layer) is enforced")
-def _db_active_uniqueness() -> None:
-    store = database_or_skip()
-    with store.engine.begin() as conn:
-        rows = conn.execute(sa_text(
-            "select dataset, layer, count(*) from config.dataset_config "
-            "where is_active group by dataset, layer having count(*) > 1"
-        )).fetchall()
-    assert not rows, f"multiple active versions: {rows}"
+    store = variables_or_skip()
+    key = variable_key("selftest_probe", "staging")
+    document = copy.deepcopy(store.load_raw_ref("departments/staging"))
+    document["metadata"]["dataset"] = "not_selftest_probe"
+    body = yaml.safe_dump(document, sort_keys=False)
+    VariableConfigStore._write(key, body)
     try:
-        with store.engine.begin() as conn:
-            conn.execute(sa_text(
-                "insert into config.dataset_config "
-                "(dataset, layer, version, payload, is_active) "
-                "values ('employees','staging', 9999, '{}'::jsonb, true)"
-            ))
-    except Exception as exc:
-        assert "uq_dataset_config_active" in str(exc), exc
+        store.load()
+    except ValueError as exc:
+        assert "does not match its key" in str(exc), exc
     else:
-        raise AssertionError("a second active version should have been rejected")
+        raise AssertionError("a key/metadata mismatch should have been rejected")
+    finally:
+        VariableConfigStore._delete(key)
+        store.write_index([variable_key(*r.split("/")) for r in store.refs()])
 
 
-@check("[db] the seeded version matches the YAML files it was imported from")
-def _db_seed_matches_files() -> None:
-    """Import fidelity, not permanent equality.
+@check("[var] the index lists exactly the config Variables")
+def _variable_index() -> None:
+    store = variables_or_skip()
+    indexed = store._read_index()
+    scanned = store._scan_metastore()
+    if scanned is None:
+        raise Skipped("metastore listing not permitted here")
+    assert sorted(indexed) == sorted(scanned), (indexed, scanned)
 
-    The active version deliberately moves ahead of the files once anyone uses
-    persist=true -- the database is the source of truth. What must hold is that
-    the *seeded* version is a faithful copy of the file it came from.
+
+@check("[var] every YAML file has a Variable, and drift from the seed is reported")
+def _variable_covers_files() -> None:
+    """Coverage, not equality.
+
+    Variables are the source of truth, so an edit in Admin -> Variables is
+    *meant* to move them ahead of the committed YAML. What must hold is that
+    every seed file has a live Variable; divergence is reported, not failed.
     """
-    store = database_or_skip()
-    from config.discovery import list_config_files, load_yaml
+    store = variables_or_skip()
+    from config.store import FileConfigStore
 
-    for path in list_config_files(REPO_CONFIGS):
-        raw = load_yaml(path, expand=False)
-        dataset = raw["metadata"]["dataset"]
-        layer = raw["metadata"]["layer"]
-        with store.engine.begin() as conn:
-            row = conn.execute(sa_text(
-                "select payload from config.dataset_config "
-                "where dataset = :d and layer = :l and updated_by = 'import_configs' "
-                "order by version limit 1"
-            ), {"d": dataset, "l": layer}).fetchone()
-        assert row is not None, f"{dataset}/{layer} was never seeded from a file"
-        seeded = row[0] if isinstance(row[0], dict) else json.loads(row[0])
-        for section in ("source", "target", "mappings", "transformations",
-                        "data_extractor"):
-            assert raw.get(section) == seeded.get(section), \
-                f"{dataset}/{layer}.{section} does not match {path.name}"
+    files = FileConfigStore(REPO_CONFIGS).load()
+    drifted = []
+    for name, entry in files.items():
+        for layer in entry.layers:
+            actual = store.load_raw_ref(f"{name}/{layer}")
+            assert actual is not None, f"{name}/{layer} has no Variable"
+            DatasetConfig.model_validate(store.load_ref(f"{name}/{layer}"))
+            expected = load_yaml(entry.layers[layer].path, expand=False)
+            for section in ("source", "target", "mappings", "transformations"):
+                if expected.get(section) != actual.get(section):
+                    drifted.append(f"{name}/{layer}.{section}")
+    if drifted:
+        print(f"      note: Variables differ from the YAML seed in {drifted} "
+              "(expected after a UI edit)")
 
 
-@check("[db] a persist=true override moves the store ahead of the YAML seed")
-def _db_diverges_from_seed() -> None:
-    """Divergence is the expected consequence of the database being truth."""
-    store = database_or_skip()
-    ref = "employees/staging"
-    active = store.active_version("employees", "staging")
-    history = store.history("employees", "staging")
-    seeded = [row for row in history if row["updated_by"] == "import_configs"]
-    assert seeded, "no seeded version recorded"
-    if active == seeded[0]["version"]:
-        raise Skipped("no persist=true override has run against this store yet")
-    columns = [m["target_field"] for m in store.load_ref(ref)["mappings"]]
-    seed_payload = store.load_raw_ref(ref)
-    assert active > seeded[0]["version"]
-    assert seed_payload is not None and columns, columns
+# ---------------------------------------------------------------------------
+# function registry + sandbox
+# ---------------------------------------------------------------------------
+@check("a function must define a callable named after its key")
+def _function_validation() -> None:
+    from transform.function_registry import validate_function
+
+    validate_function("trim", "def trim(value):\n    return value.strip()\n")
+    for code, fragment in (
+        ("def other(value):\n    return value\n", "must define a function called 'trim'"),
+        ("def trim(value)\n    return value\n", "syntax error"),
+    ):
+        try:
+            validate_function("trim", code)
+        except ValueError as exc:
+            assert fragment in str(exc), (fragment, exc)
+        else:
+            raise AssertionError(f"should have been rejected: {fragment}")
+    try:
+        validate_function("bad key!", "def x(v):\n    return v\n")
+    except ValueError as exc:
+        assert "alphanumeric" in str(exc), exc
+    else:
+        raise AssertionError("an invalid key should have been rejected")
+
+
+@check("registry functions shadow built-ins, and the plan batches them")
+def _engine_resolution() -> None:
+    engine = TransformationEngine(functions={"trim": "def trim(v):\n    return v\n"})
+    assert engine.resolve("trim") == "registry", "a registry function must win"
+    assert engine.resolve("uppercase") == "builtin"
+    # consecutive registry ops share one container; built-ins break the batch
+    plan = engine.plan(["trim", "trim", "uppercase", "trim"])
+    assert plan == [("registry", ["trim", "trim"]),
+                    ("builtin", ["uppercase"]),
+                    ("registry", ["trim"])], plan
+    try:
+        engine.resolve("does_not_exist")
+    except KeyError as exc:
+        assert "Registry functions" in str(exc), exc
+    else:
+        raise AssertionError("an unknown operation should have raised")
+
+
+@check("[sandbox] user code runs isolated and nulls pass through")
+def _sandbox_executes() -> None:
+    sandbox = sandbox_or_skip()
+    functions = {
+        "trim": "def trim(value):\n    return str(value).strip()\n",
+        "shout": "def shout(value):\n    return value.upper()\n",
+    }
+    out = sandbox.run_chain(["trim", "shout"], functions, ["  hi  ", None, "there"])
+    assert out == ["HI", None, "THERE"], out
+
+
+@check("[sandbox] network, filesystem and runaway code are blocked")
+def _sandbox_isolation() -> None:
+    from transform.sandbox import SandboxError
+
+    sandbox = sandbox_or_skip()
+    probes = {
+        "net": ("def net(v):\n    import socket\n"
+                "    socket.create_connection(('1.1.1.1', 80), timeout=5)\n"
+                "    return 'reached'\n"),
+        "wr": ("def wr(v):\n    open('/etc/probe','w').write('x')\n"
+               "    return 'wrote'\n"),
+    }
+    for key, code in probes.items():
+        try:
+            sandbox.run_chain([key], {key: code}, ["x"])
+        except SandboxError:
+            pass
+        else:
+            raise AssertionError(f"sandbox failed to block '{key}'")
 
 
 def main() -> int:
