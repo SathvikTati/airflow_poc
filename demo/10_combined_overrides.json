@@ -1,0 +1,33 @@
+{
+  "datasets": {
+    "include": [],
+    "exclude": ["departments"]
+  },
+  "overrides": {
+    "employees": {
+      "transformations": {
+        "employee_id": {
+          "set": ["normalize_id", "validate_id"],
+          "persist": false
+        }
+      },
+      "schema": {
+        "add": {
+          "location": "varchar"
+        },
+        "persist": false
+      },
+      "base": {
+        "query": "SELECT * FROM staging.employees_stg WHERE salary >= 70000"
+      }
+    },
+    "customer_address": {
+      "transformations": {
+        "city": {
+          "add": ["uppercase"],
+          "persist": false
+        }
+      }
+    }
+  }
+}

@@ -277,6 +277,23 @@ Runtime JSON can pull the parents of a selection into the run:
 `exclude` still wins: an excluded parent is never pulled back in, and the child logs that
 it is running without it.
 
+**Barrier vs precise edges** — the two knobs give you either, from configuration alone:
+
+| You want | Configure |
+|---|---|
+| waves: everything in 100 finishes before 200 starts | different `seq_id` values |
+| precise edges only: `C` waits for `A`, `D` waits for `B`, nothing else | one shared `seq_id` + `depends_on` |
+
+The wave barrier is a full cross-product on purpose (every dataset in the next wave waits
+for every dataset in the previous one) — that is what "wave" means. If that is too strict,
+put the datasets in the same wave and let `depends_on` carry the ordering.
+
+**Reading the DAG in the UI** — Airflow's Grid renders tasks in *definition order*, not
+dependency order, so the framework builds its task groups in wave order and defines
+`finalize_run` last. The Grid therefore reads top-to-bottom as the run actually executes,
+and the DAG's docs (shown above the graph) print the wave plan built from the current
+configuration. Display order is cosmetic either way: execution comes only from the edges.
+
 **Graph errors**: discovery is deliberately tolerant — an unknown parent, a cycle or a
 `seq_id`/`depends_on` contradiction is logged and the offending edge dropped, so one bad
 file cannot stop every other dataset from being scheduled. The DAG's
@@ -340,7 +357,15 @@ A malformed Variable **fails the first task** rather than being ignored, and a l
 breaks is logged as a warning — a standing default that silently stops applying would be
 the worst failure mode this layer could have.
 
-Set it from the UI, or equivalently:
+Two accepted shapes, whichever is easier to edit in the UI:
+
+| Variable | Holds |
+|---|---|
+| `etl_runtime_defaults` | the whole document (wins when present) |
+| `etl_datasets` | just the selection block |
+| `etl_overrides` | just the overrides block |
+
+Set it from the UI (Admin → Variables), or equivalently:
 
 ```bash
 docker compose exec airflow airflow variables set etl_runtime_defaults \
@@ -348,8 +373,17 @@ docker compose exec airflow airflow variables set etl_runtime_defaults \
 docker compose exec airflow airflow variables delete etl_runtime_defaults
 ```
 
-Outside Airflow, `ETL_RUNTIME_DEFAULTS` (JSON) is the same layer, so the CLI behaves
+Outside Airflow each Variable falls back to its own name upper-cased as an environment
+variable (`ETL_RUNTIME_DEFAULTS`, `ETL_DATASETS`, `ETL_OVERRIDES`), so the CLI behaves
 identically.
+
+> **`AIRFLOW__CORE__FERNET_KEY` is pinned in `docker-compose.yml`, and it matters.** The key
+> otherwise lives in `airflow.cfg` *inside* the container, so `docker compose up
+> --force-recreate` generates a new one and every Variable or Connection typed into the UI
+> becomes permanently undecryptable (`Can't decrypt _val for key=…, invalid token`). With
+> the key pinned, values survive a recreate — verified by creating a Variable, recreating
+> the container, and reading it back. If you ever change the key, delete and re-enter
+> anything previously encrypted with the old one.
 
 ## 6b. Trigger JSON reference
 
@@ -541,7 +575,7 @@ Spec ambiguities resolved, and POC-level simplifications, stated plainly:
 
 ## 12. Verified
 
-- `scripts/selftest.py` — 50/50 checks with a database (45 + 6 skipped without one) (discovery, both layouts, all four selection rules,
+- `scripts/selftest.py` — 53/53 checks with a database (48 + 6 skipped without one) (discovery, both layouts, all four selection rules,
   add/remove/set semantics, ambiguity rejection, persist=false immutability, persist=true
   versioning + archival, ordered transformations, mapping types and casts, validation
   modes, invalid-config rejection).
@@ -552,6 +586,12 @@ Spec ambiguities resolved, and POC-level simplifications, stated plainly:
 - Persistent schema change (Demo 9): config v1 → v2 with v1 archived, Alembic revision
   generated from `0001_baseline` and applied, `location` present in
   `staging.employees_stg` with data.
+- Encryption durability: a Variable created before `docker compose up --force-recreate`
+  reads back intact afterwards, and connections keep resolving — the failure this fixes was
+  reproduced first (three UI-created Variables lost to a regenerated Fernet key).
+- Variable shapes: an inert `etl_runtime_defaults` left every dataset SUCCESS; a split
+  `etl_datasets` with `exclude: ["customer_address"]` skipped exactly that dataset on a run
+  triggered with `{}`.
 - UI management: with `AIRFLOW_CONN_*` set, a UI connection edit was silently ignored
   (`BaseHook` resolved `postgres`, the UI showed `edited-in-ui`); after moving connections
   into the metastore the same edit took effect immediately. An `etl_runtime_defaults`

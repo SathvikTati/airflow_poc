@@ -1,0 +1,16 @@
+{
+  "datasets": {
+    "include": ["employees"],
+    "exclude": []
+  },
+  "overrides": {
+    "employees": {
+      "schema": {
+        "add": {
+          "location": "varchar"
+        },
+        "persist": false
+      }
+    }
+  }
+}

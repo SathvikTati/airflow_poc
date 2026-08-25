@@ -1,0 +1,15 @@
+{
+  "datasets": {
+    "include": ["employees"],
+    "exclude": [],
+    "with_dependencies": true
+  },
+  "overrides": {
+    "employees": {
+      "base": {
+        "query": "SELECT e.employee_id, e.employee_name, e.department_id, e.hire_date, e.salary, d.department_name FROM staging.employees_stg e LEFT JOIN base.departments d ON d.department_id = e.department_id",
+        "schema": { "add": { "department_name": "varchar" }, "persist": false }
+      }
+    }
+  }
+}

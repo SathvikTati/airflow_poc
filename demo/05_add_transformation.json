@@ -1,0 +1,16 @@
+{
+  "datasets": {
+    "include": ["employees"],
+    "exclude": []
+  },
+  "overrides": {
+    "employees": {
+      "transformations": {
+        "employee_id": {
+          "add": ["normalize_id"],
+          "persist": false
+        }
+      }
+    }
+  }
+}
