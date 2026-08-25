@@ -1,0 +1,134 @@
+# POC environment: one Postgres (Airflow metadata + staging/base/audit), MinIO as
+# the S3-compatible source, an SFTP server, and a single Airflow container running
+# `scheduler + webserver`. Credentials live here / in Airflow Connections -- never in YAML.
+name: config-driven-etl-poc
+
+x-etl-env: &etl-env
+  # --- framework ---
+  PYTHONPATH: /opt/project
+  ETL_PROJECT_ROOT: /opt/project
+  ETL_CONFIGS_DIR: /opt/project/configs
+  ETL_DB_URL: postgresql+psycopg2://etl:etl@postgres:5432/etl
+  # The database is the source of truth for dataset configuration;
+  # configs/*.yaml is the seed (scripts/import_configs.py) and offline fallback.
+  ETL_CONFIG_SOURCE: database
+  ETL_LOCAL_IMPORT_DIR: /opt/project/data/local
+  ETL_S3_BUCKET: etl-imports
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./scripts/init_postgres.sql:/docker-entrypoint-initdb.d/10-init-etl.sql:ro
+    ports:
+      - "55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  minio:
+    image: minio/minio:RELEASE.2024-06-13T22-53-53Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - miniodata:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  sftp:
+    image: atmoz/sftp:alpine
+    # published for linux/amd64 only -- runs under emulation on Apple Silicon
+    platform: linux/amd64
+    # user:password:::chroot-relative upload dir  ->  sftp path /imports/<file>
+    command: etl:etl:::imports
+    volumes:
+      - ./data/sftp:/home/etl/imports
+    ports:
+      - "2222:22"
+
+  airflow:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      sftp:
+        condition: service_started
+    user: "${AIRFLOW_UID:-50000}:0"
+    environment:
+      <<: *etl-env
+      # Seeded into the metastore on first boot (see scripts/airflow_entrypoint.sh),
+      # never exported as AIRFLOW_CONN_* -- env-var connections take precedence over
+      # the metastore and would make Admin -> Connections edits silently ineffective.
+      ETL_BOOTSTRAP_CONN_POSTGRES: postgresql://etl:etl@postgres:5432/etl
+      ETL_BOOTSTRAP_CONN_SFTP_EMPLOYEES: sftp://etl:etl@sftp:22
+      ETL_BOOTSTRAP_CONN_AWS_IMPORTS: aws://minioadmin:minioadmin@?endpoint_url=http%3A%2F%2Fminio%3A9000&region_name=us-east-1
+      # Pinned so encrypted Variables and Connections survive `docker compose up
+      # --force-recreate`. Without this, Airflow generates a new key into
+      # airflow.cfg inside the container on every recreate, and every value a user
+      # typed into the UI becomes permanently undecryptable. POC key -- generate
+      # your own with: python -c "from cryptography.fernet import Fernet;
+      # print(Fernet.generate_key().decode())"
+      AIRFLOW__CORE__FERNET_KEY: "j8ge60mEIE_a6VhDJOkgMNWcMOvAPRwldRMeq3EuUn8="
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/project/dags
+      AIRFLOW__CORE__PARALLELISM: "16"
+      AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "16"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+      AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "15"
+      AIRFLOW__API_AUTH__JWT_SECRET: poc-not-a-real-secret
+      # POC convenience: no login prompt on the Airflow 3 UI.
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+    volumes:
+      - .:/opt/project
+    ports:
+      - "8080:8080"
+    # `command`, not `entrypoint`: the image entrypoint registers the (arbitrary)
+    # AIRFLOW_UID in /etc/passwd, which Airflow requires.
+    command: ["bash", "/opt/project/scripts/airflow_entrypoint.sh"]
+    healthcheck:
+      test: ["CMD-SHELL",
+             "curl -sf http://localhost:8080/api/v2/monitor/health || curl -sf http://localhost:8080/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+
+  # One-shot: generate the three sample Excel files and publish them to S3/SFTP/local.
+  #   docker compose run --rm seed
+  seed:
+    build: .
+    depends_on:
+      minio:
+        condition: service_started
+    user: "${AIRFLOW_UID:-50000}:0"
+    environment:
+      <<: *etl-env
+      # This one-shot has no Airflow metastore, so it resolves connections from
+      # env-var URIs -- the documented fallback in utils/connections.py.
+      AIRFLOW_CONN_SFTP_EMPLOYEES: sftp://etl:etl@sftp:22
+      AIRFLOW_CONN_AWS_IMPORTS: aws://minioadmin:minioadmin@?endpoint_url=http%3A%2F%2Fminio%3A9000&region_name=us-east-1
+    volumes:
+      - .:/opt/project
+    command: ["python", "/opt/project/scripts/seed.py"]
+    profiles: ["tools"]
+
+volumes:
+  pgdata:
+  miniodata:

@@ -1,0 +1,12 @@
+venv/
+__pycache__/
+*.py[cod]
+.env
+logs/*
+!logs/.gitkeep
+data/local/*.xlsx
+data/sftp/*.xlsx
+data/s3/*.xlsx
+data/work/
+.DS_Store
+migrations/.alembic.lock
