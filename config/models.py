@@ -52,15 +52,18 @@ class ConnectionRef(StrictModel):
 
 class Metadata(StrictModel):
     name: str
+    # Identity is (client, dataset): two clients may both have an "employees"
+    # dataset, and they must not collide in the store or the audit tables.
+    client: str = Field(description="Owning client, e.g. hr or crm")
     dataset: str = Field(description="Logical dataset id linking staging and base")
     layer: str
     version: int = 1
     source_system: Optional[str] = None
     description: Optional[str] = None
     owner: Optional[str] = None
-    # Grouping label. With configs in Variables there is no directory to
-    # infer it from, so it is declared here (optional).
-    group: Optional[str] = None
+    # Provenance stamped by the resolver: which template@version produced this.
+    # Recorded in the audit row so a past run stays explainable.
+    template: Optional[str] = None
     # --- execution ordering -------------------------------------------------
     # seq_id is a coarse "wave": every dataset in a lower wave finishes before a
     # higher wave starts. depends_on states a hard, per-dataset prerequisite --
@@ -75,6 +78,20 @@ class Metadata(StrictModel):
         if value not in ("staging", "base"):
             raise ValueError("metadata.layer must be 'staging' or 'base'")
         return value
+
+    @field_validator("client", "dataset")
+    @classmethod
+    def _identifier(cls, value: str) -> str:
+        if not value or not value.replace("_", "").replace("-", "").isalnum():
+            raise ValueError(
+                f"'{value}' must be alphanumeric with underscores or hyphens"
+            )
+        return value
+
+    @property
+    def ref(self) -> str:
+        """Globally unique reference: '<client>/<dataset>/<layer>'."""
+        return f"{self.client}/{self.dataset}/{self.layer}"
 
     @field_validator("depends_on")
     @classmethod
@@ -253,6 +270,35 @@ class Validations(StrictModel):
         return value
 
 
+class TemplateOverride(StrictModel):
+    """Keyed edits applied on top of a template.
+
+    Deliberately *not* a free-form deep merge: config sections are lists, and
+    merging lists by position is unpredictable. These use the same
+    add/remove/set vocabulary as the runtime JSON, keyed by the field that
+    identifies an entry.
+    """
+
+    transformations: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    mappings: Dict[str, Any] = Field(default_factory=dict)
+    validations: Optional[Dict[str, Any]] = None
+    source: Dict[str, Any] = Field(default_factory=dict)
+    target: Dict[str, Any] = Field(default_factory=dict)
+    data_extractor: Dict[str, Any] = Field(default_factory=dict)
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("mappings")
+    @classmethod
+    def _mappings(cls, value: Dict[str, Any]) -> Dict[str, Any]:
+        allowed = {"add", "remove", "set"}
+        unknown = set(value) - allowed
+        if unknown:
+            raise ValueError(
+                f"mappings override supports {sorted(allowed)}, got {sorted(unknown)}"
+            )
+        return value
+
+
 class DatasetConfig(StrictModel):
     """One YAML file: a single dataset at a single layer."""
 
@@ -263,6 +309,11 @@ class DatasetConfig(StrictModel):
     transformations: List[Transformation] = Field(default_factory=list)
     mappings: List[Mapping] = Field(default_factory=list)
     validations: Optional[Validations] = None
+    # Set only on the *authored* document; the resolver strips these after
+    # applying them, so a resolved config never still claims to extend anything.
+    extends: Optional[str] = None
+    with_: Dict[str, Any] = Field(default_factory=dict, alias="with")
+    override: Optional[TemplateOverride] = None
 
     @model_validator(mode="after")
     def _layer_rules(self) -> "DatasetConfig":
