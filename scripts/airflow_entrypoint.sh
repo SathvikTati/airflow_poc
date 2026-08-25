@@ -37,7 +37,37 @@ bootstrap_connection postgres        "${ETL_BOOTSTRAP_CONN_POSTGRES:-}"
 bootstrap_connection sftp_employees  "${ETL_BOOTSTRAP_CONN_SFTP_EMPLOYEES:-}"
 bootstrap_connection aws_imports     "${ETL_BOOTSTRAP_CONN_AWS_IMPORTS:-}"
 
-echo "[entrypoint] seeding the config store from YAML if it is empty"
+# SimpleAuthManager reads its password file as {"user": "password"} and only
+# generates a password for users missing from it, so seeding it makes ours stick.
+echo "[entrypoint] seeding Airflow UI passwords"
+python - <<'PYEOF'
+import json, os
+from airflow.api_fastapi.auth.managers.simple.simple_auth_manager import SimpleAuthManager
+
+path = SimpleAuthManager.get_generated_password_file()
+try:
+    existing = json.load(open(path)) if os.path.exists(path) else {}
+except ValueError:
+    existing = {}
+
+wanted = {}
+for entry in (os.environ.get("AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS") or "").split(","):
+    if ":" not in entry:
+        continue
+    username = entry.split(":", 1)[0].strip()
+    password = os.environ.get(f"ETL_UI_PASSWORD_{username.upper()}")
+    if password:
+        wanted[username] = password
+
+if wanted:
+    existing.update(wanted)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as handle:
+        json.dump(existing, handle)
+    print(f"[entrypoint] seeded {len(wanted)} UI password(s) into {path}")
+PYEOF
+
+echo "[entrypoint] seeding config Variables from YAML if none exist"
 python /opt/project/scripts/import_configs.py --if-empty
 
 echo "[entrypoint] airflow version: $(airflow version)"

@@ -9,10 +9,19 @@ x-etl-env: &etl-env
   ETL_PROJECT_ROOT: /opt/project
   ETL_CONFIGS_DIR: /opt/project/configs
   ETL_DB_URL: postgresql+psycopg2://etl:etl@postgres:5432/etl
-  # The database is the source of truth for dataset configuration;
-  # configs/*.yaml is the seed (scripts/import_configs.py) and offline fallback.
-  ETL_CONFIG_SOURCE: database
+  # Airflow Variables are the source of truth for dataset configuration and for
+  # transformation functions; configs/*.yaml is the seed (scripts/import_configs.py)
+  # and the offline fallback.
+  ETL_CONFIG_SOURCE: variables
   ETL_LOCAL_IMPORT_DIR: /opt/project/data/local
+  # Sandbox for user-authored transformation code. The sandbox is a *sibling*
+  # container, so it needs the host path of the exchange directory, not ours.
+  ETL_SANDBOX_DIR: /opt/project/data/work/sandbox
+  ETL_SANDBOX_HOST_DIR: ${PWD}/data/work/sandbox
+  ETL_SANDBOX_IMAGE: python:3.12-alpine
+  ETL_SANDBOX_TIMEOUT: "30"
+  ETL_SANDBOX_MEMORY: 256m
+  ETL_SANDBOX_CPUS: "0.5"
   ETL_S3_BUCKET: etl-imports
 
 services:
@@ -94,10 +103,19 @@ services:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
       AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "15"
       AIRFLOW__API_AUTH__JWT_SECRET: poc-not-a-real-secret
-      # POC convenience: no login prompt on the Airflow 3 UI.
-      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+      # Real login, using Airflow's own auth manager. Passwords are seeded into
+      # SimpleAuthManager's password file by the entrypoint; it only generates a
+      # password for a user that is not already in that file.
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "false"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "sathvik:admin,bhagat:admin,jishnu:viewer"
+      ETL_UI_PASSWORD_SATHVIK: pass123
+      ETL_UI_PASSWORD_BHAGAT: pass123
+      ETL_UI_PASSWORD_JISHNU: pass123
     volumes:
       - .:/opt/project
+      # Needed to launch isolated sibling containers for user-authored code.
+      # This is root-equivalent on the host -- see transform/sandbox.py.
+      - /var/run/docker.sock:/var/run/docker.sock
     ports:
       - "8080:8080"
     # `command`, not `entrypoint`: the image entrypoint registers the (arbitrary)
