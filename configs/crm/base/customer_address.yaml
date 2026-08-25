@@ -1,0 +1,99 @@
+metadata:
+  name: customer_address
+  dataset: customer_address
+  layer: base
+  version: 1
+  seq_id: 100                 # wave 100 (the default): independent of the HR datasets
+  source_system: PostgreSQL
+  description: Curated customer address dimension
+
+source:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: staging
+  table: customer_address_stg
+
+target:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: base
+  table: customer_address
+  load_strategy: truncate
+
+data_extractor:
+  query: |
+    SELECT customer_id,
+           customer_name,
+           street_address,
+           city,
+           state,
+           postal_code,
+           country,
+           account_id
+    FROM staging.customer_address_stg
+    WHERE customer_id IS NOT NULL
+
+transformations:
+  - field: customer_name
+    operations:
+      - collapse_spaces
+  - field: street_address
+    operations:
+      - collapse_spaces
+
+mappings:
+  - source_field: customer_id
+    target_field: customer_id
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: customer_name
+    target_field: customer_name
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: street_address
+    target_field: street_address
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: city
+    target_field: city
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: state
+    target_field: state
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: postal_code
+    target_field: postal_code
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: country
+    target_field: country
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: account_id
+    target_field: account_id
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: null
+    target_field: record_source
+    mapping_type: default
+    default_value: staging.customer_address_stg
+    target_dtype: varchar
+
+validations:
+  on_error: fail
+  rules:
+    - field: customer_id
+      rules:
+        - not_null
+        - unique

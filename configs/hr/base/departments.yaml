@@ -1,0 +1,78 @@
+metadata:
+  name: departments
+  dataset: departments
+  layer: base
+  version: 1
+  seq_id: 100                 # wave 100 (the default): no prerequisites
+  source_system: PostgreSQL
+  description: Curated department dimension
+
+source:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: staging
+  table: departments_stg
+
+target:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: base
+  table: departments
+  load_strategy: truncate
+
+data_extractor:
+  # A configured projection/derivation -- no SQL in the DAG.
+  query: |
+    SELECT department_id,
+           department_name,
+           cost_center,
+           manager_id,
+           UPPER(cost_center) AS cost_center_key
+    FROM staging.departments_stg
+
+transformations:
+  - field: department_name
+    operations:
+      - collapse_spaces
+
+mappings:
+  - source_field: department_id
+    target_field: department_id
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: department_name
+    target_field: department_name
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: cost_center
+    target_field: cost_center
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: cost_center_key
+    target_field: cost_center_key
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: manager_id
+    target_field: manager_id
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: null
+    target_field: record_source
+    mapping_type: default
+    default_value: staging.departments_stg
+    target_dtype: varchar
+
+validations:
+  on_error: fail
+  rules:
+    - field: department_id
+      rules:
+        - not_null
+        - unique

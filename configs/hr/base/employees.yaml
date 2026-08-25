@@ -1,0 +1,80 @@
+metadata:
+  name: employees
+  dataset: employees          # links this file to the staging config above
+  layer: base
+  version: 1
+  seq_id: 200                 # later wave: starts once wave 100 has finished
+  depends_on:
+    - departments             # FK parent: base.departments must be loaded first
+  source_system: PostgreSQL
+  description: Curated employee dimension built from the staging table
+
+source:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: staging
+  table: employees_stg
+
+target:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: base
+  table: employees
+  load_strategy: truncate
+
+data_extractor:
+  # The query is configuration, never DAG code.
+  query: |
+    SELECT *
+    FROM staging.employees_stg
+
+transformations:
+  - field: employee_name
+    operations:
+      - collapse_spaces
+  - field: employee_id
+    operations:
+      - trim
+      - normalize_id
+
+mappings:
+  - source_field: employee_id
+    target_field: employee_id
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: employee_name
+    target_field: employee_name
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: department_id
+    target_field: department_id
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: hire_date
+    target_field: hire_date
+    mapping_type: direct
+    target_dtype: date
+
+  - source_field: salary
+    target_field: salary
+    mapping_type: direct
+    target_dtype: numeric
+
+  - source_field: null
+    target_field: record_source
+    mapping_type: default
+    default_value: staging.employees_stg
+    target_dtype: varchar
+
+validations:
+  on_error: fail
+  rules:
+    - field: employee_id
+      rules:
+        - not_null
+        - unique

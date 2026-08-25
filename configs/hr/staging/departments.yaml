@@ -1,0 +1,88 @@
+metadata:
+  name: departments
+  dataset: departments
+  layer: staging
+  version: 1
+  seq_id: 100                 # wave 100 (the default): no prerequisites
+  source_system: LOCAL_FILESYSTEM
+  description: Department reference data from a local Excel file
+
+source:
+  type: local
+  connection:
+    connection_id: postgres           # local files need no secret; the id is still declared
+  path: ${ETL_LOCAL_IMPORT_DIR}/departments.xlsx
+  file_type: xlsx
+  sheet_name: departments
+
+target:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: staging
+  table: departments_stg
+  load_strategy: truncate
+
+data_extractor:
+  flat_file_columns:
+    - department_id
+    - department_name
+    - cost_center
+    - manager_id
+
+transformations:
+  - field: department_id
+    operations:
+      - trim
+      - uppercase
+      - normalize_id
+  - field: department_name
+    operations:
+      - trim
+      - title_case
+  - field: cost_center
+    operations:
+      - trim
+      - uppercase
+
+mappings:
+  - source_field: department_id
+    target_field: department_id
+    mapping_type: direct
+    source_dtype: varchar
+    target_dtype: varchar
+
+  - source_field: department_name
+    target_field: department_name
+    mapping_type: direct
+    source_dtype: varchar
+    target_dtype: varchar
+
+  - source_field: cost_center
+    target_field: cost_center
+    mapping_type: direct
+    source_dtype: varchar
+    target_dtype: varchar
+
+  - source_field: manager_id
+    target_field: manager_id
+    mapping_type: direct
+    source_dtype: varchar
+    target_dtype: varchar
+
+  - source_field: null
+    target_field: created_by
+    mapping_type: default
+    default_value: etl_connector
+    target_dtype: varchar
+
+validations:
+  on_error: fail
+  rules:
+    - field: department_id
+      rules:
+        - not_null
+        - unique
+    - field: department_name
+      rules:
+        - not_null

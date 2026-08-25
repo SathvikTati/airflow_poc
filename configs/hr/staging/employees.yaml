@@ -1,0 +1,107 @@
+metadata:
+  name: employees
+  dataset: employees
+  layer: staging
+  version: 1
+  seq_id: 200                 # later wave: starts once wave 100 has finished
+  depends_on:
+    - departments             # employees.department_id references departments.department_id
+  source_system: SFTP
+  description: Employee data from an SFTP Excel file
+
+source:
+  type: sftp
+  connection:
+    connection_id: sftp_employees      # credentials live in the Airflow Connection
+  path: /imports/employees.xlsx
+  file_type: xlsx
+  sheet_name: employees
+
+target:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: staging
+  table: employees_stg
+  load_strategy: truncate
+
+data_extractor:
+  # `location` exists in the source file but is deliberately NOT extracted here;
+  # demos 8 and 9 add it through the runtime JSON.
+  flat_file_columns:
+    - employee_id
+    - first_name
+    - last_name
+    - department_id
+    - hire_date
+    - salary
+
+transformations:
+  - field: employee_id
+    operations:
+      - trim
+      - uppercase
+  - field: first_name
+    operations:
+      - trim
+      - title_case
+  - field: last_name
+    operations:
+      - trim
+      - title_case
+  - field: department_id
+    operations:
+      - trim
+      - uppercase
+      - normalize_id
+
+mappings:
+  - source_field: employee_id
+    target_field: employee_id
+    mapping_type: direct
+    source_dtype: varchar
+    target_dtype: varchar
+
+  - source_field:
+      - first_name
+      - last_name
+    target_field: employee_name
+    mapping_type: concat
+    separator: " "
+    target_dtype: varchar
+
+  - source_field: department_id
+    target_field: department_id
+    mapping_type: direct
+    source_dtype: varchar
+    target_dtype: varchar
+
+  - source_field: hire_date
+    target_field: hire_date
+    mapping_type: direct
+    source_dtype: date
+    target_dtype: date
+
+  - source_field: salary
+    target_field: salary
+    mapping_type: direct
+    source_dtype: numeric
+    target_dtype: numeric
+
+  - source_field: null
+    target_field: created_by
+    mapping_type: default
+    default_value: etl_connector
+    target_dtype: varchar
+
+validations:
+  on_error: fail
+  rules:
+    - field: employee_id
+      rules:
+        - not_null
+        - unique
+    - field: salary
+      rules:
+        - type: range
+          min: 0
