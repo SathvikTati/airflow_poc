@@ -1,0 +1,21 @@
+# Client manifest for 'crm'.
+# Owns DAG-level concerns only: schedule, notifications, which
+# datasets run and in what order. Never pipeline concerns.
+client: crm
+description: ETL workflow for client 'crm'
+dag:
+  dag_id: crm_etl
+  schedule: '@daily'
+  catchup: false
+  max_active_runs: 1
+  tags:
+  - crm
+  retries: 0
+notifications:
+  emails: []
+  on_failure: true
+datasets:
+- dataset: customer_address
+  enabled: true
+  seq_id: 100
+  depends_on: []

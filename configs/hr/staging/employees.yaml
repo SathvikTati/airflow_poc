@@ -1,5 +1,6 @@
 metadata:
   name: employees
+  client: hr
   dataset: employees
   layer: staging
   version: 1

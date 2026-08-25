@@ -1,0 +1,21 @@
+# Client manifest for 'sathvik'.
+# Owns DAG-level concerns only: schedule, notifications, which
+# datasets run and in what order. Never pipeline concerns.
+client: sathvik
+description: ETL workflow for client 'sathvik'
+dag:
+  dag_id: sathvik_etl
+  schedule: null
+  catchup: false
+  max_active_runs: 1
+  tags:
+  - sathvik
+  retries: 0
+notifications:
+  emails: []
+  on_failure: true
+datasets:
+- dataset: customer_address
+  enabled: true
+  seq_id: 100
+  depends_on: []

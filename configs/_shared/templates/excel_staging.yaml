@@ -1,0 +1,63 @@
+# Reusable staging template: an Excel file from SFTP into a staging table.
+#
+# Parameters are substituted with {{ name }} from the extending document's `with:`
+# block. Identity (client/dataset/layer) always comes from the instance.
+template:
+  name: excel_staging
+  version: 1
+  description: Excel file over SFTP -> staging table, with id/name hygiene
+  params:
+    - source_path
+    - sheet
+    - table
+    - id_field
+    - columns
+
+metadata:
+  source_system: SFTP
+  description: Staging load from an SFTP Excel file
+
+source:
+  type: sftp
+  connection:
+    connection_id: sftp_employees
+  path: "{{ source_path }}"
+  file_type: xlsx
+  sheet_name: "{{ sheet }}"
+
+target:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: staging
+  table: "{{ table }}"
+  load_strategy: truncate
+
+data_extractor:
+  flat_file_columns: "{{ columns }}"
+
+transformations:
+  - field: "{{ id_field }}"
+    operations:
+      - trim
+      - uppercase
+
+mappings:
+  - source_field: "{{ id_field }}"
+    target_field: "{{ id_field }}"
+    mapping_type: direct
+    source_dtype: varchar
+    target_dtype: varchar
+  - source_field: null
+    target_field: created_by
+    mapping_type: default
+    default_value: etl_connector
+    target_dtype: varchar
+
+validations:
+  on_error: fail
+  rules:
+    - field: "{{ id_field }}"
+      rules:
+        - not_null
+        - unique

@@ -1,5 +1,6 @@
 metadata:
   name: departments
+  client: hr
   dataset: departments
   layer: base
   version: 1

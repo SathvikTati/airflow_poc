@@ -1,0 +1,111 @@
+metadata:
+  name: customer_address
+  client: sathvik
+  dataset: customer_address
+  layer: staging
+  version: 1
+  seq_id: 100
+  source_system: S3
+  description: Customer addresses from S3, processed this client's way
+
+source:
+  type: s3
+  connection:
+    connection_id: aws_imports          # credentials come from the Airflow Connection
+  bucket: ${ETL_S3_BUCKET}
+  path: imports/customer_address.xlsx
+  file_type: xlsx
+  sheet_name: customer_address
+
+target:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  # Client-scoped table names: crm loads the same dataset name, and two clients
+  # must never write each other's tables.
+  schema: staging
+  table: sathvik_customer_address_stg
+  load_strategy: truncate
+
+data_extractor:
+  flat_file_columns:
+    - customer_id
+    - first_name
+    - last_name
+    - city
+    - state
+    - country
+
+transformations:
+  - field: customer_id
+    operations:
+      - trim
+      - normalize_id
+  - field: first_name
+    operations:
+      - trim
+      - title_case
+  - field: last_name
+    operations:
+      - trim
+      - title_case
+  - field: city
+    operations:
+      - trim
+      - uppercase
+  - field: state
+    operations:
+      - trim
+      - uppercase
+  - field: country
+    operations:
+      - trim
+      - uppercase
+
+mappings:
+  - source_field: customer_id
+    target_field: customer_id
+    mapping_type: direct
+    source_dtype: varchar
+    target_dtype: varchar
+
+  - source_field:
+      - first_name
+      - last_name
+    target_field: customer_name
+    mapping_type: concat
+    separator: " "
+    target_dtype: varchar
+
+  - source_field: city
+    target_field: city
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: state
+    target_field: state
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: country
+    target_field: country
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: null
+    target_field: created_by
+    mapping_type: default
+    default_value: etl_connector
+    target_dtype: varchar
+
+validations:
+  on_error: fail
+  rules:
+    - field: customer_id
+      rules:
+        - not_null
+        - unique
+    - field: country
+      rules:
+        - type: in_set
+          values: [US, CA, GB]
