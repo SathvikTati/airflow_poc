@@ -1,0 +1,30 @@
+# Client manifest for 'hr'.
+# Owns DAG-level concerns only: schedule, notifications, which
+# datasets run and in what order. Never pipeline concerns.
+client: hr
+description: ETL workflow for client 'hr'
+dag:
+  dag_id: hr_etl
+  schedule: '@hourly'
+  catchup: false
+  max_active_runs: 1
+  tags:
+  - hr
+  retries: 0
+notifications:
+  emails: []
+  on_failure: true
+datasets:
+- dataset: contractors
+  enabled: true
+  seq_id: 100
+  depends_on: []
+- dataset: departments
+  enabled: true
+  seq_id: 100
+  depends_on: []
+- dataset: employees
+  enabled: true
+  seq_id: 200
+  depends_on:
+  - departments

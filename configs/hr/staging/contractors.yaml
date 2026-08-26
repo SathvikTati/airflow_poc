@@ -1,0 +1,39 @@
+# Built from a shared template instead of copying employees.yaml.
+# The template is PINNED at v1: editing the template cannot silently change this
+# workflow. Use `excel_staging@latest` to opt into following it.
+extends: excel_staging@1
+
+with:
+  source_path: /imports/employees.xlsx
+  sheet: employees
+  table: contractors_stg
+  id_field: employee_id
+  columns:
+    - employee_id
+    - first_name
+    - last_name
+    - department_id
+
+metadata:
+  name: contractors
+  client: hr
+  dataset: contractors
+  layer: staging
+  version: 1
+
+# Only the differences from the template, keyed rather than positional.
+override:
+  transformations:
+    employee_id:
+      set: [trim, uppercase, normalize_id]
+  mappings:
+    add:
+      - source_field: [first_name, last_name]
+        target_field: contractor_name
+        mapping_type: concat
+        separator: " "
+        target_dtype: varchar
+      - source_field: department_id
+        target_field: department_id
+        mapping_type: direct
+        target_dtype: varchar

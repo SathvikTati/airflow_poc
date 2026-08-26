@@ -31,6 +31,7 @@ class TransformFunction:
     key: str
     code: str
     origin: str = ""
+    scope: str = "global"   # "global" or a client name
 
 
 def function_variable_key(key: str) -> str:
@@ -42,6 +43,14 @@ def parse_function_key(variable_key: str) -> Optional[str]:
         return None
     key = variable_key[len(FUNCTION_PREFIX):]
     return key or None
+
+
+def split_scoped_key(name: str, clients: List[str]) -> tuple:
+    """('hr__trim', ['hr']) -> ('hr', 'trim'); otherwise ('global', name)."""
+    for client in clients:
+        if name.startswith(f"{client}__"):
+            return client, name[len(client) + 2:]
+    return "global", name
 
 
 def validate_function(key: str, code: str) -> None:
@@ -134,25 +143,50 @@ class FunctionRegistry:
         )
         log.info("Updated '%s' with %d function(s)", FUNCTION_INDEX_VARIABLE, len(names))
 
-    def all(self) -> Dict[str, TransformFunction]:
+    def all(self, client: Optional[str] = None) -> Dict[str, TransformFunction]:
+        """Functions visible to ``client``: client-specific override global.
+
+        Naming: ``etl_function__trim`` is global, ``etl_function__hr__trim`` is
+        HR's override. A global function key therefore may not itself contain
+        ``__`` -- that separator is reserved for the client segment.
+        """
         from config.store import VariableConfigStore
 
-        functions: Dict[str, TransformFunction] = {}
+        globals_: Dict[str, TransformFunction] = {}
+        overrides: Dict[str, TransformFunction] = {}
+
         for variable_key in self.list_keys():
-            key = parse_function_key(variable_key)
-            if not key:
+            name = parse_function_key(variable_key)
+            if not name:
                 continue
             code = VariableConfigStore._read(variable_key)
             if code in (None, ""):
                 continue
-            functions[key] = TransformFunction(
-                key=key, code=str(code), origin=f"variable://{variable_key}"
-            )
-        return functions
+            entry = TransformFunction(key=name, code=str(code),
+                                      origin=f"variable://{variable_key}")
+            if client and name.startswith(f"{client}__"):
+                key = name[len(client) + 2:]
+                entry.key = key
+                entry.scope = client
+                overrides[key] = entry
+            elif "__" not in name:
+                globals_[name] = entry
 
-    def get(self, key: str) -> Optional[TransformFunction]:
+        if overrides:
+            log.info("Client '%s' overrides function(s): %s",
+                     client, sorted(overrides))
+        return {**globals_, **overrides}
+
+    def get(self, key: str, client: Optional[str] = None) -> Optional[TransformFunction]:
         from config.store import VariableConfigStore
 
+        if client:
+            scoped = VariableConfigStore._read(
+                function_variable_key(f"{client}__{key}"))
+            if scoped not in (None, ""):
+                return TransformFunction(
+                    key=key, code=str(scoped), scope=client,
+                    origin=f"variable://{function_variable_key(f'{client}__{key}')}")
         code = VariableConfigStore._read(function_variable_key(key))
         if code in (None, ""):
             return None

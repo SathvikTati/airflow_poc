@@ -1,5 +1,6 @@
 metadata:
   name: customer_address
+  client: crm
   dataset: customer_address
   layer: base
   version: 1

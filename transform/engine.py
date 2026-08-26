@@ -35,11 +35,17 @@ REGISTRY = "registry"
 
 class TransformationEngine:
     def __init__(self, functions: Optional[Dict[str, str]] = None,
-                 sandbox: Any = None, use_registry: bool = True) -> None:
-        """``functions`` maps key -> python source; loaded lazily when omitted."""
+                 sandbox: Any = None, use_registry: bool = True,
+                 client: Optional[str] = None) -> None:
+        """``functions`` maps key -> python source; loaded lazily when omitted.
+
+        ``client`` enables per-client function overrides: resolution is
+        client function -> global function -> built-in.
+        """
         self._functions = functions
         self._sandbox = sandbox
         self._use_registry = use_registry
+        self._client = client
 
     # -- resolution --------------------------------------------------------
     @property
@@ -55,7 +61,8 @@ class TransformationEngine:
             from transform.function_registry import FunctionRegistry
 
             functions = {
-                key: fn.code for key, fn in FunctionRegistry().all().items()
+                key: fn.code
+                for key, fn in FunctionRegistry().all(client=self._client).items()
             }
             if functions:
                 log.info("Function registry offers %d user-defined operation(s): %s",

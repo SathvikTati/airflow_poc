@@ -1,5 +1,6 @@
 metadata:
   name: employees
+  client: hr
   dataset: employees          # links this file to the staging config above
   layer: base
   version: 1

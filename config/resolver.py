@@ -16,10 +16,11 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from config.discovery import DatasetEntry, discover_datasets
+from config.discovery import ConfigFile, DatasetEntry, discover_datasets
 from config.models import DatasetConfig
 from config.runtime import LayerOverride, RuntimeConfig, SchemaOverride, TransformationOverride
 from config.store import ConfigStore, get_store
+from config.templates import resolve_document
 from utils.logging import get_logger
 
 log = get_logger("resolver")
@@ -50,7 +51,7 @@ class EffectiveConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     dataset: str
-    group: str
+    client: str
     staging: DatasetConfig
     base: Optional[DatasetConfig] = None
     runtime_config: Dict[str, Any] = Field(default_factory=dict)
@@ -116,13 +117,16 @@ class ConfigResolver:
 
     def __init__(self, entries: Optional[Dict[str, DatasetEntry]] = None,
                  configs_root=None, store: Optional[ConfigStore] = None,
-                 source: Optional[str] = None) -> None:
+                 source: Optional[str] = None, client: Optional[str] = None) -> None:
         # An explicit directory means files; otherwise ETL_CONFIG_SOURCE decides
-        # (database by default -- it is the source of truth).
+        # (Airflow Variables by default -- they are the source of truth).
         self.store = store or get_store(
             root=Path(configs_root) if configs_root else None, source=source
         )
-        self.entries = entries if entries is not None else self.store.load()
+        self.client = client
+        self.entries = (
+            entries if entries is not None else self.store.load(client)
+        )
 
     @property
     def dataset_names(self) -> List[str]:
@@ -144,7 +148,16 @@ class ConfigResolver:
         versions: Dict[str, int] = {}
 
         for layer, config_file in entry.layers.items():
-            permanent_raw = copy.deepcopy(config_file.raw)
+            # Templates first: the resolved document is what "permanent" means, so
+            # the diff below shows runtime overrides rather than template noise.
+            template_trace: List[str] = []
+            permanent_raw = resolve_document(
+                copy.deepcopy(config_file.raw), self.store, template_trace
+            )
+            if template_trace:
+                trace.extend(f"{dataset}/{layer}: {line}" for line in template_trace)
+            config_file = ConfigFile(path=config_file.path, raw=permanent_raw,
+                                     origin=config_file.origin)
             snapshot[layer] = DatasetConfig.model_validate(permanent_raw).model_dump(
                 by_alias=True, mode="json"
             )
@@ -183,7 +196,7 @@ class ConfigResolver:
                         )
                     else:
                         version = self.store.persist(
-                            dataset, layer, persist_raw, persist_trace,
+                            entry.client, dataset, layer, persist_raw, persist_trace,
                         )
                         effective_raw.setdefault("metadata", {})["version"] = version
                         config_file.raw = persist_raw
@@ -204,7 +217,7 @@ class ConfigResolver:
 
         effective = EffectiveConfig(
             dataset=dataset,
-            group=entry.group,
+            client=entry.client,
             staging=resolved["staging"],
             base=resolved.get("base"),
             runtime_config=runtime.as_dict(),

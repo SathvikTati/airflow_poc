@@ -1,151 +1,366 @@
-# POC environment: one Postgres (Airflow metadata + staging/base/audit), MinIO as
-# the S3-compatible source, an SFTP server, and a single Airflow container running
-# `scheduler + webserver`. Credentials live here / in Airflow Connections -- never in YAML.
+# POC environment:
+# - one Postgres for Airflow metadata + ETL staging/base/audit
+# - MinIO as S3-compatible source
+# - SFTP server
+# - single Airflow container running scheduler + webserver
+# - optional standalone Config UI
+#
+# Runtime configuration/secrets are supplied through .env.
+# Do NOT commit .env.
+
 name: config-driven-etl-poc
 
 x-etl-env: &etl-env
-  # --- framework ---
+  # ----------------------------------------------------------
+  # Framework
+  # ----------------------------------------------------------
   PYTHONPATH: /opt/project
-  ETL_PROJECT_ROOT: /opt/project
-  ETL_CONFIGS_DIR: /opt/project/configs
-  ETL_DB_URL: postgresql+psycopg2://etl:etl@postgres:5432/etl
-  # Airflow Variables are the source of truth for dataset configuration and for
-  # transformation functions; configs/*.yaml is the seed (scripts/import_configs.py)
-  # and the offline fallback.
-  ETL_CONFIG_SOURCE: variables
-  ETL_LOCAL_IMPORT_DIR: /opt/project/data/local
-  # Sandbox for user-authored transformation code. The sandbox is a *sibling*
-  # container, so it needs the host path of the exchange directory, not ours.
-  ETL_SANDBOX_DIR: /opt/project/data/work/sandbox
-  ETL_SANDBOX_HOST_DIR: ${PWD}/data/work/sandbox
-  ETL_SANDBOX_IMAGE: python:3.12-alpine
-  ETL_SANDBOX_TIMEOUT: "30"
-  ETL_SANDBOX_MEMORY: 256m
-  ETL_SANDBOX_CPUS: "0.5"
-  ETL_S3_BUCKET: etl-imports
+  ETL_PROJECT_ROOT: ${ETL_PROJECT_ROOT}
+  ETL_CONFIGS_DIR: ${ETL_CONFIGS_DIR}
+  ETL_CONFIG_SOURCE: ${ETL_CONFIG_SOURCE}
+  ETL_LOCAL_IMPORT_DIR: ${ETL_LOCAL_IMPORT_DIR}
+
+  ETL_DB_URL: ${ETL_DB_URL}
+
+  # Sandbox
+  ETL_SANDBOX_DIR: ${ETL_SANDBOX_DIR}
+  ETL_SANDBOX_HOST_DIR: ${ETL_SANDBOX_HOST_DIR}
+  ETL_SANDBOX_IMAGE: ${ETL_SANDBOX_IMAGE}
+  ETL_SANDBOX_TIMEOUT: ${ETL_SANDBOX_TIMEOUT}
+  ETL_SANDBOX_MEMORY: ${ETL_SANDBOX_MEMORY}
+  ETL_SANDBOX_CPUS: ${ETL_SANDBOX_CPUS}
+
+  # S3
+  ETL_S3_BUCKET: ${ETL_S3_BUCKET}
+
 
 services:
+
+  # ==========================================================
+  # PostgreSQL
+  # ==========================================================
   postgres:
     image: postgres:15
+
     environment:
-      POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
-      POSTGRES_DB: airflow
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./scripts/init_postgres.sql:/docker-entrypoint-initdb.d/10-init-etl.sql:ro
+
     ports:
-      - "55432:5432"
+      - "${POSTGRES_HOST_PORT}:${POSTGRES_PORT}"
+
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER}"
+        ]
       interval: 5s
       timeout: 5s
       retries: 20
 
+
+  # ==========================================================
+  # MinIO
+  # ==========================================================
   minio:
     image: minio/minio:RELEASE.2024-06-13T22-53-53Z
-    command: server /data --console-address ":9001"
+
+    command:
+      - server
+      - /data
+      - --console-address
+      - ":${MINIO_CONSOLE_PORT}"
+
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+
     volumes:
       - miniodata:/data
+
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "${MINIO_HOST_PORT}:${MINIO_PORT}"
+      - "${MINIO_CONSOLE_PORT}:${MINIO_CONSOLE_PORT}"
+
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test:
+        [
+          "CMD",
+          "mc",
+          "ready",
+          "local"
+        ]
       interval: 5s
       timeout: 5s
       retries: 20
 
+
+  # ==========================================================
+  # SFTP
+  # ==========================================================
   sftp:
     image: atmoz/sftp:alpine
-    # published for linux/amd64 only -- runs under emulation on Apple Silicon
-    platform: linux/amd64
-    # user:password:::chroot-relative upload dir  ->  sftp path /imports/<file>
-    command: etl:etl:::imports
-    volumes:
-      - ./data/sftp:/home/etl/imports
-    ports:
-      - "2222:22"
 
+    # Runs under emulation on Apple Silicon.
+    platform: linux/amd64
+
+    # user:password:::chroot-relative upload directory
+    # Result:
+    #   sftp://etl:etl@sftp:22
+    #   /imports/<file>
+    command: "${SFTP_USER}:${SFTP_PASSWORD}:::imports"
+
+    volumes:
+      - ./data/sftp:/home/${SFTP_USER}/imports
+
+    ports:
+      - "${SFTP_HOST_PORT}:${SFTP_PORT}"
+
+
+  # ==========================================================
+  # Airflow
+  # ==========================================================
   airflow:
     build: .
+
     depends_on:
       postgres:
         condition: service_healthy
+
       minio:
         condition: service_started
+
       sftp:
         condition: service_started
-    user: "${AIRFLOW_UID:-50000}:0"
+
+    user: "${AIRFLOW_UID}:0"
+
     environment:
       <<: *etl-env
-      # Seeded into the metastore on first boot (see scripts/airflow_entrypoint.sh),
-      # never exported as AIRFLOW_CONN_* -- env-var connections take precedence over
-      # the metastore and would make Admin -> Connections edits silently ineffective.
-      ETL_BOOTSTRAP_CONN_POSTGRES: postgresql://etl:etl@postgres:5432/etl
-      ETL_BOOTSTRAP_CONN_SFTP_EMPLOYEES: sftp://etl:etl@sftp:22
-      ETL_BOOTSTRAP_CONN_AWS_IMPORTS: aws://minioadmin:minioadmin@?endpoint_url=http%3A%2F%2Fminio%3A9000&region_name=us-east-1
-      # Pinned so encrypted Variables and Connections survive `docker compose up
-      # --force-recreate`. Without this, Airflow generates a new key into
-      # airflow.cfg inside the container on every recreate, and every value a user
-      # typed into the UI becomes permanently undecryptable. POC key -- generate
-      # your own with: python -c "from cryptography.fernet import Fernet;
-      # print(Fernet.generate_key().decode())"
-      AIRFLOW__CORE__FERNET_KEY: "j8ge60mEIE_a6VhDJOkgMNWcMOvAPRwldRMeq3EuUn8="
-      AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+
+      # ------------------------------------------------------
+      # ETL bootstrap connections
+      # ------------------------------------------------------
+      #
+      # These are seeded into Airflow's metastore by the
+      # entrypoint.
+      #
+      # They are intentionally NOT AIRFLOW_CONN_* variables,
+      # because AIRFLOW_CONN_* would override connections
+      # edited through Admin -> Connections.
+      #
+      ETL_BOOTSTRAP_CONN_POSTGRES: ${ETL_BOOTSTRAP_CONN_POSTGRES}
+      ETL_BOOTSTRAP_CONN_SFTP_EMPLOYEES: ${ETL_BOOTSTRAP_CONN_SFTP_EMPLOYEES}
+      ETL_BOOTSTRAP_CONN_AWS_IMPORTS: ${ETL_BOOTSTRAP_CONN_AWS_IMPORTS}
+
+      # ------------------------------------------------------
+      # Airflow core
+      # ------------------------------------------------------
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+      AIRFLOW__CORE__EXECUTOR: ${AIRFLOW_EXECUTOR}
+      AIRFLOW__CORE__LOAD_EXAMPLES: ${AIRFLOW_LOAD_EXAMPLES}
+
       AIRFLOW__CORE__DAGS_FOLDER: /opt/project/dags
-      AIRFLOW__CORE__PARALLELISM: "16"
-      AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "16"
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
-      AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "15"
-      AIRFLOW__API_AUTH__JWT_SECRET: poc-not-a-real-secret
-      # Real login, using Airflow's own auth manager. Passwords are seeded into
-      # SimpleAuthManager's password file by the entrypoint; it only generates a
-      # password for a user that is not already in that file.
+      AIRFLOW__CORE__PLUGINS_FOLDER: /opt/project/plugins
+
+      AIRFLOW__CORE__PARALLELISM: ${AIRFLOW_PARALLELISM}
+      AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: ${AIRFLOW_MAX_ACTIVE_TASKS_PER_DAG}
+
+      # ------------------------------------------------------
+      # Database
+      # ------------------------------------------------------
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: ${ETL_DB_URL}
+
+      # ------------------------------------------------------
+      # DAG processor
+      # ------------------------------------------------------
+      AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: ${AIRFLOW_DAG_PROCESSOR_REFRESH_INTERVAL}
+
+      # ------------------------------------------------------
+      # API authentication
+      # ------------------------------------------------------
+      AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_API_JWT_SECRET}
+
+      # ------------------------------------------------------
+      # Simple Auth Manager
+      # ------------------------------------------------------
       AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "false"
-      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "sathvik:admin,bhagat:admin,jishnu:viewer"
-      ETL_UI_PASSWORD_SATHVIK: pass123
-      ETL_UI_PASSWORD_BHAGAT: pass123
-      ETL_UI_PASSWORD_JISHNU: pass123
+
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: ${AIRFLOW_SIMPLE_AUTH_USERS}
+
+      # ------------------------------------------------------
+      # Config UI
+      # ------------------------------------------------------
+      ETL_UI_PREFIX: ${ETL_UI_PREFIX}
+
+      # Writes go through Airflow's REST API so the audit log
+      # attributes the operation to the signed-in user.
+      ETL_AIRFLOW_API_URL: ${ETL_AIRFLOW_API_URL}
+
+      # ------------------------------------------------------
+      # UI passwords
+      # ------------------------------------------------------
+      ETL_UI_PASSWORD_SATHVIK: ${ETL_UI_PASSWORD_SATHVIK}
+      ETL_UI_PASSWORD_BHAGAT: ${ETL_UI_PASSWORD_BHAGAT}
+      ETL_UI_PASSWORD_JISHNU: ${ETL_UI_PASSWORD_JISHNU}
+
     volumes:
       - .:/opt/project
-      # Needed to launch isolated sibling containers for user-authored code.
-      # This is root-equivalent on the host -- see transform/sandbox.py.
+
+      # Required by transform/sandbox.py to launch isolated
+      # sibling containers for user-authored transformation code.
+      #
+      # WARNING:
+      # Access to docker.sock is effectively root-equivalent
+      # on the host.
       - /var/run/docker.sock:/var/run/docker.sock
+
     ports:
-      - "8080:8080"
-    # `command`, not `entrypoint`: the image entrypoint registers the (arbitrary)
-    # AIRFLOW_UID in /etc/passwd, which Airflow requires.
-    command: ["bash", "/opt/project/scripts/airflow_entrypoint.sh"]
+      - "${AIRFLOW_HOST_PORT}:8080"
+
+    # The image entrypoint registers AIRFLOW_UID in /etc/passwd.
+    # Therefore command is used instead of overriding entrypoint.
+    command:
+      [
+        "bash",
+        "/opt/project/scripts/airflow_entrypoint.sh"
+      ]
+
     healthcheck:
-      test: ["CMD-SHELL",
-             "curl -sf http://localhost:8080/api/v2/monitor/health || curl -sf http://localhost:8080/health"]
+      test:
+        [
+          "CMD-SHELL",
+          "curl -sf http://localhost:8080/api/v2/monitor/health || curl -sf http://localhost:8080/health"
+        ]
       interval: 15s
       timeout: 10s
       retries: 20
 
-  # One-shot: generate the three sample Excel files and publish them to S3/SFTP/local.
-  #   docker compose run --rm seed
-  seed:
+
+  # ==========================================================
+  # Standalone Config UI
+  # ==========================================================
+  #
+  # Not started by default.
+  #
+  # Start with:
+  #
+  #   docker compose --profile standalone up -d config-ui
+  #
+  # Then:
+  #
+  #   http://localhost:8000
+  #
+  config-ui:
+    profiles:
+      - standalone
+
     build: .
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    user: "${AIRFLOW_UID}:0"
+
+    environment:
+      <<: *etl-env
+
+      # Standalone UI talks to Airflow container.
+      ETL_AIRFLOW_API_URL: http://airflow:8080
+
+      # No /config prefix when running standalone.
+      ETL_UI_PREFIX: ""
+
+      # Airflow metadata DB.
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: ${ETL_DB_URL}
+
+      # Same Fernet key is required to decrypt encrypted
+      # Airflow Variables and Connections.
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+
+    volumes:
+      - .:/opt/project
+
+      # Required for isolated transformation sandbox.
+      - /var/run/docker.sock:/var/run/docker.sock
+
+    ports:
+      - "${CONFIG_UI_HOST_PORT}:8000"
+
+    working_dir: /opt/project
+
+    # The Airflow image entrypoint prepends "airflow" to
+    # commands, so explicitly invoke Python/uvicorn.
+    command:
+      [
+        "python",
+        "-m",
+        "uvicorn",
+        "admin.app:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000"
+      ]
+
+
+  # ==========================================================
+  # Seed
+  # ==========================================================
+  #
+  # One-shot command:
+  #
+  #   docker compose --profile tools run --rm seed
+  #
+  # Generates sample Excel files and publishes them to:
+  # - S3 / MinIO
+  # - SFTP
+  # - local
+  #
+  seed:
+    profiles:
+      - tools
+
+    build: .
+
     depends_on:
       minio:
         condition: service_started
-    user: "${AIRFLOW_UID:-50000}:0"
+
+      sftp:
+        condition: service_started
+
+    user: "${AIRFLOW_UID}:0"
+
     environment:
       <<: *etl-env
-      # This one-shot has no Airflow metastore, so it resolves connections from
-      # env-var URIs -- the documented fallback in utils/connections.py.
-      AIRFLOW_CONN_SFTP_EMPLOYEES: sftp://etl:etl@sftp:22
-      AIRFLOW_CONN_AWS_IMPORTS: aws://minioadmin:minioadmin@?endpoint_url=http%3A%2F%2Fminio%3A9000&region_name=us-east-1
+
+      # The seed container does not have the Airflow metastore,
+      # so connections are supplied through AIRFLOW_CONN_*.
+      AIRFLOW_CONN_SFTP_EMPLOYEES: ${ETL_BOOTSTRAP_CONN_SFTP_EMPLOYEES}
+
+      AIRFLOW_CONN_AWS_IMPORTS: ${ETL_BOOTSTRAP_CONN_AWS_IMPORTS}
+
     volumes:
       - .:/opt/project
-    command: ["python", "/opt/project/scripts/seed.py"]
-    profiles: ["tools"]
+
+    command:
+      [
+        "python",
+        "/opt/project/scripts/seed.py"
+      ]
+
+
+# ============================================================
+# Named volumes
+# ============================================================
 
 volumes:
   pgdata:

@@ -71,8 +71,11 @@ def run_layer(effective: EffectiveConfig, layer: str, run_id: str,
     ]
 
     log.info("=" * 78)
-    log.info("%s / %s -- config v%s -> %s",
-             dataset, layer, effective.config_versions.get(layer), config.target.qualified_name)
+    log.info("%s/%s / %s -- config v%s%s -> %s",
+             effective.client, dataset, layer,
+             effective.config_versions.get(layer),
+             f" (template {config.metadata.template})" if config.metadata.template else "",
+             config.target.qualified_name)
     if ephemeral_columns:
         log.info("Run-scoped (persist=false) columns: %s", ephemeral_columns)
     if persistent_changes:
@@ -85,7 +88,7 @@ def run_layer(effective: EffectiveConfig, layer: str, run_id: str,
         result.source = extraction.source_description
         result.records_extracted = extraction.row_count
 
-        transformed = TransformationEngine().apply(
+        transformed = TransformationEngine(client=effective.client).apply(
             extraction.dataframe, config.transformations
         )
         mapped = MappingEngine().apply(transformed, config.mappings)

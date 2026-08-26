@@ -233,20 +233,24 @@ def _read_variable(name: str) -> Any:
     worst failure mode this layer could have.
     """
     failures = []
+    answered = False        # a lookup returned without raising -> "absent" is real
     for lookup, label in _variable_lookups():
         try:
             value = lookup(name)
         except Exception as exc:
             failures.append(f"{label}: {type(exc).__name__}: {exc}")
             continue
+        answered = True
         if value not in (None, ""):
-            log.info("Read Airflow Variable '%s' via %s", name, label)
+            log.debug("Read Airflow Variable '%s' via %s", name, label)
             return value
 
     env_value = os.environ.get(name.upper())
     if env_value:
         return env_value
-    if failures:
+    # Only a genuine lookup failure is worth a warning. If any backend answered
+    # cleanly, the Variable simply does not exist -- a normal, quiet outcome.
+    if failures and not answered:
         log.warning("Could not read Airflow Variable '%s' from any source (%s)",
                     name, "; ".join(failures))
     return None

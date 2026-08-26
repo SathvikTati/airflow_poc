@@ -1,0 +1,47 @@
+metadata:
+  name: contractors
+  client: hr
+  dataset: contractors
+  layer: base
+  version: 1
+  source_system: PostgreSQL
+  description: Curated contractor dimension
+
+source:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: staging
+  table: contractors_stg
+
+target:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: base
+  table: contractors
+  load_strategy: truncate
+
+data_extractor:
+  query: |
+    SELECT employee_id, contractor_name, department_id
+    FROM staging.contractors_stg
+
+mappings:
+  - source_field: employee_id
+    target_field: contractor_id
+    mapping_type: direct
+    target_dtype: varchar
+  - source_field: contractor_name
+    target_field: contractor_name
+    mapping_type: direct
+    target_dtype: varchar
+  - source_field: department_id
+    target_field: department_id
+    mapping_type: direct
+    target_dtype: varchar
+  - source_field: null
+    target_field: record_source
+    mapping_type: default
+    default_value: staging.contractors_stg
+    target_dtype: varchar

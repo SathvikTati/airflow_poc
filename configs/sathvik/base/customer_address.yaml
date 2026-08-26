@@ -1,0 +1,86 @@
+metadata:
+  name: customer_address
+  client: sathvik
+  dataset: customer_address
+  layer: base
+  version: 1
+  seq_id: 100
+  source_system: PostgreSQL
+  description: Curated customer addresses for this client
+
+source:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: staging
+  table: sathvik_customer_address_stg
+
+target:
+  type: postgresql
+  connection:
+    connection_id: postgres
+  schema: base
+  table: sathvik_customer_address
+  load_strategy: truncate
+
+data_extractor:
+  # Reads this client's own staging table, and derives a display label.
+  query: |
+    SELECT customer_id,
+           customer_name,
+           city,
+           state,
+           country,
+           city || ', ' || country AS location
+    FROM staging.sathvik_customer_address_stg
+    WHERE customer_id IS NOT NULL
+
+transformations:
+  - field: customer_name
+    operations:
+      - collapse_spaces
+
+mappings:
+  - source_field: customer_id
+    target_field: customer_id
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: customer_name
+    target_field: customer_name
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: city
+    target_field: city
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: state
+    target_field: state
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: country
+    target_field: country
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: location
+    target_field: location
+    mapping_type: direct
+    target_dtype: varchar
+
+  - source_field: null
+    target_field: record_source
+    mapping_type: default
+    default_value: staging.sathvik_customer_address_stg
+    target_dtype: varchar
+
+validations:
+  on_error: fail
+  rules:
+    - field: customer_id
+      rules:
+        - not_null
+        - unique
