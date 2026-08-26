@@ -120,7 +120,7 @@ class SourceConfig(StrictModel):
     bucket: Optional[str] = None
     file_type: str = "xlsx"
     sheet_name: Union[str, int] = 0
-    header_row: int = 0
+    header_row: Optional[int] = None
     # database sources
     db_schema: Optional[str] = Field(default=None, alias="schema")
     table: Optional[str] = None
