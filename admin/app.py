@@ -17,6 +17,7 @@ standalone (``uvicorn admin.app:app``) with ETL_UI_PREFIX unset.
 """
 from __future__ import annotations
 
+import contextvars
 import html
 import os
 import sys
@@ -25,9 +26,10 @@ from typing import Any, Dict, List, Optional
 sys.path.insert(0, os.environ.get("ETL_PROJECT_ROOT", "/opt/project"))
 
 import yaml
-from fastapi import Depends, FastAPI, Form, HTTPException, status
+from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from starlette.concurrency import run_in_threadpool
 
 from admin import airflow_api, scaffold
 from admin.airflow_api import AirflowError, Session
@@ -50,7 +52,19 @@ from utils.logging import get_logger
 log = get_logger("admin.app")
 
 app = FastAPI(title="ETL Configuration", docs_url=None, redoc_url=None)
-security = HTTPBasic()
+# auto_error=False so the Airflow session cookie gets a chance before we demand
+# credentials -- otherwise every embedded request 401s before we look at it.
+security = HTTPBasic(auto_error=False)
+
+# Airflow's own UI session, written by its frontend at path "/" (see
+# COOKIE_NAME_JWT_TOKEN in airflow.api_fastapi.auth.managers.base_auth_manager).
+# Mounted on the same origin, we receive it too.
+AIRFLOW_COOKIE = "_token"
+
+# True when this response is being rendered inside Airflow's UI, so page() can
+# drop the chrome Airflow already provides. Set per request in current().
+_embedded: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "embedded", default=False)
 store = VariableConfigStore()
 functions = FunctionRegistry()
 
@@ -86,18 +100,60 @@ def redirect(path: str, code: int = 303) -> RedirectResponse:
     return RedirectResponse(f"{UI_PREFIX}{path}", code)
 
 
-def current(credentials: HTTPBasicCredentials = Depends(security)) -> Session:
-    """Sign in with Airflow credentials -- this app has no user store."""
+async def _session_from_airflow_cookie(request: Request) -> Optional[Session]:
+    """Reuse Airflow's own signed-in session, when it sent us one.
+
+    Validation is Airflow's: the same auth manager call its API uses, so an
+    expired or forged token is rejected here for the same reason it would be
+    there. The token is reused verbatim for our writes, which keeps the audit
+    log attributing them to the real user.
+    """
+    token = request.cookies.get(AIRFLOW_COOKIE)
+    if not token:
+        return None
     try:
-        session = airflow_api.login(credentials.username, credentials.password)
-    except AirflowError as exc:
-        raise HTTPException(status_code=503, detail=exc.message)
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Airflow rejected those credentials",
-            headers={"WWW-Authenticate": 'Basic realm="ETL Configuration"'})
-    return session
+        from airflow.api_fastapi.app import get_auth_manager
+
+        user = await get_auth_manager().get_user_from_token(token)
+    except Exception as exc:  # expired, forged, or no auth manager (standalone)
+        log.debug("Airflow session cookie unusable: %s: %s",
+                  type(exc).__name__, exc)
+        return None
+    return Session(username=user.get_name(), token=token)
+
+
+async def current(request: Request,
+                  credentials: Optional[HTTPBasicCredentials] =
+                  Depends(security)) -> Session:
+    """Sign in as Airflow -- this app has no user store of its own.
+
+    Airflow's session cookie first, so a visitor already signed into Airflow is
+    not asked again (a Basic prompt inside Airflow's own page would be absurd).
+    Basic auth remains for the standalone deployment, curl and scripts.
+    """
+    _embedded.set(request.headers.get("sec-fetch-dest") == "iframe"
+                  or request.query_params.get("embedded") == "1")
+
+    session = await _session_from_airflow_cookie(request)
+    if session is not None:
+        return session
+
+    if credentials is not None:
+        try:
+            # In a threadpool: this dependency is async, and the login is a
+            # blocking call to the very server running it. Inline, it would
+            # stall the event loop and time out against itself.
+            session = await run_in_threadpool(
+                airflow_api.login, credentials.username, credentials.password)
+        except AirflowError as exc:
+            raise HTTPException(status_code=503, detail=exc.message)
+        if session is not None:
+            return session
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Sign in to Airflow first, or send Airflow credentials",
+        headers={"WWW-Authenticate": 'Basic realm="ETL Configuration"'})
 
 
 # ---------------------------------------------------------------------------
@@ -292,24 +348,28 @@ def _tree(active: str = "") -> str:
         out.append(f'<a class="file{on}" href="/function/{key}">{html.escape(key)}</a>')
     out.append('</div></div>')
 
-    out.append('<div class="sgroup"><div class="slabel">Airflow</div>'
-               '<div class="tree">'
-               '<a class="plain" href="%AIRFLOW%/dags">DAGs and runs &#8599;</a>'
-               '<a class="plain" href="%AIRFLOW%/variables">Variables &#8599;</a>'
-               '<a class="plain" href="%AIRFLOW%/events">Audit log &#8599;</a>'
-               '</div></div>')
+    if not _embedded.get():
+        out.append('<div class="sgroup"><div class="slabel">Airflow</div>'
+                   '<div class="tree">'
+                   '<a class="plain" href="%AIRFLOW%/dags">DAGs and runs &#8599;</a>'
+                   '<a class="plain" href="%AIRFLOW%/variables">Variables &#8599;</a>'
+                   '<a class="plain" href="%AIRFLOW%/events">Audit log &#8599;</a>'
+                   '</div></div>')
     return "".join(out)
 
 
 def page(title: str, body: str, session: Session, active: str = "") -> HTMLResponse:
+    # Embedded in Airflow's UI, our own title bar would sit under Airflow's --
+    # two headers for one page. Airflow already shows the page and the user.
+    brand = "" if _embedded.get() else (
+        f'<div class="brand"><b>ETL Configuration</b>'
+        f'<span>{html.escape(session.username)} · via Airflow</span></div>')
     markup = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <title>{html.escape(title)} · ETL Configuration</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>{_CSS}</style></head><body><div class="shell">
 <aside class="side">
-  <div class="brand"><b>ETL Configuration</b>
-  <span>{html.escape(session.username)} · via Airflow</span></div>
-  {_tree(active)}
+  {brand}{_tree(active)}
 </aside>
 <main class="main">{body}</main>
 </div></body></html>"""
