@@ -855,7 +855,7 @@ def _ui_prefix_is_single_sourced() -> None:
 @check("[ui] the Airflow plugin mounts the app at the prefix the app renders")
 def _ui_plugin_agrees_with_app() -> None:
     try:
-        from airflow.plugins_manager import AirflowPlugin  # noqa: F401
+        from airflow.plugins_manager import AirflowPlugin
     except Exception as exc:
         raise Skipped(f"Airflow unavailable ({type(exc).__name__})")
     sys.path.insert(0, str(REPO_ROOT / "plugins"))
@@ -875,6 +875,18 @@ def _ui_plugin_agrees_with_app() -> None:
     from admin import app as ui
     assert ui.UI_PREFIX == config_ui.URL_PREFIX.rstrip("/"), \
         (ui.UI_PREFIX, config_ui.URL_PREFIX)
+
+    # Airflow 3.1+ nav entry. Its href must point at the mount, or the nav item
+    # renders an iframe onto a 404.
+    views = getattr(config_ui.ConfigUIPlugin, "external_views", [])
+    if hasattr(AirflowPlugin, "external_views"):
+        assert len(views) == 1, views
+        view = views[0]
+        assert view["href"] == f"{config_ui.URL_PREFIX}/", view
+        assert view["url_route"] and view["destination"] == "nav", view
+        # Airflow renders a plugin icon as <img src>, so markup would not show.
+        for key in ("icon", "icon_dark_mode"):
+            assert view[key].startswith("data:image/svg+xml,"), key
 
 
 def main() -> int:
